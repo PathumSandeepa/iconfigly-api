@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS config_versions CASCADE;
+DROP TABLE IF EXISTS config_items CASCADE;
