@@ -244,6 +244,28 @@ func TestChangeRoutesAreRegistered(t *testing.T) {
 	}
 }
 
+func TestNotificationRoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	recRules := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recRules, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/notification-rules", nil))
+	if recRules.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on notification-rules, got %d", recRules.Code)
+	}
+
+	recInbox := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recInbox, httptest.NewRequest(http.MethodGet, "/api/v1/notifications", nil))
+	if recInbox.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on notifications inbox, got %d", recInbox.Code)
+	}
+
+	recReadAll := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recReadAll, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-all", nil))
+	if recReadAll.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on notifications read-all, got %d", recReadAll.Code)
+	}
+}
+
 func TestUnknownRouteReturns404(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := httptest.NewRecorder()
