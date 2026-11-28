@@ -206,6 +206,22 @@ func TestConfigRoutesAreRegistered(t *testing.T) {
 	}
 }
 
+func TestSecretRefRoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	recList := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/secret-refs", nil))
+	if recList.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on secret-refs list, got %d", recList.Code)
+	}
+
+	recResolve := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recResolve, httptest.NewRequest(http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/secret-refs/0192e226-9f44-7f1b-a951-8728d48bb789/resolve", nil))
+	if recResolve.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on secret-ref resolve, got %d", recResolve.Code)
+	}
+}
+
 func TestUnknownRouteReturns404(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := httptest.NewRecorder()

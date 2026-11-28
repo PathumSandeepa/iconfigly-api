@@ -70,6 +70,16 @@ func (m *memoryResourceRepo) List(
 	return list, nil
 }
 
+func (m *memoryResourceRepo) IncrementVersion(ctx context.Context, orgID, projectID, resourceID uuid.UUID) error {
+	r, ok := m.resources[resourceID]
+	if !ok || r.OrganizationID != orgID || r.ProjectID != projectID {
+		return apperror.NotFound("resource")
+	}
+	r.Version++
+	r.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	return nil
+}
+
 type memoryTeamRepo struct {
 	teams map[uuid.UUID]*team.Team
 }
