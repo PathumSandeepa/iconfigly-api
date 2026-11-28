@@ -156,6 +156,25 @@ func (r *postgresRepository) List(
 	return resources, nil
 }
 
+func (r *postgresRepository) IncrementVersion(ctx context.Context, orgID, projectID, resourceID uuid.UUID) error {
+	conn := r.txManager.Conn(ctx)
+
+	query := `
+		UPDATE resources
+		SET version = version + 1, updated_at = $4
+		WHERE organization_id = $1 AND project_id = $2 AND id = $3
+	`
+	tag, err := conn.Exec(ctx, query, orgID, projectID, resourceID, time.Now().UTC().Truncate(time.Microsecond))
+	if err != nil {
+		return fmt.Errorf("increment resource version: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.NotFound("resource")
+	}
+
+	return nil
+}
+
 func scanResource(row pgx.Row) (*Resource, error) {
 	var r Resource
 	var rawSlug string

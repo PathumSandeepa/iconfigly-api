@@ -12,4 +12,5 @@ type ResourceRepository interface {
 	GetByID(ctx context.Context, orgID, projectID, resourceID uuid.UUID) (*Resource, error)
 	GetBySlug(ctx context.Context, orgID, projectID, envID uuid.UUID, slug valueobject.Slug) (*Resource, error)
 	List(ctx context.Context, orgID, projectID uuid.UUID, envID *uuid.UUID, resType *ResourceType) ([]*Resource, error)
+	IncrementVersion(ctx context.Context, orgID, projectID, resourceID uuid.UUID) error
 }

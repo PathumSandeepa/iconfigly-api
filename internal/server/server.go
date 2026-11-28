@@ -18,6 +18,8 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/organization"
 	"github.com/PathumSandeepa/iconfigly-api/internal/project"
 	"github.com/PathumSandeepa/iconfigly-api/internal/resource"
+	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
+	"github.com/PathumSandeepa/iconfigly-api/internal/secretref"
 	"github.com/PathumSandeepa/iconfigly-api/internal/service"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
@@ -130,6 +132,12 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	configSvc := configitem.NewService(configRepo, svcRepo, envRepo, authorizer, auditSvc, txManager)
 	configHandler := configitem.NewHandler(configSvc)
 	configHandler.RegisterRoutes(mux)
+
+	secretProvider := secretprovider.NewMockProvider()
+	secretRefRepo := secretref.NewPostgresRepository(txManager)
+	secretRefSvc := secretref.NewService(secretRefRepo, envRepo, resRepo, svcRepo, secretProvider, authorizer, auditSvc, txManager)
+	secretRefHandler := secretref.NewHandler(secretRefSvc)
+	secretRefHandler.RegisterRoutes(mux)
 
 	handler := httputil.Chain(
 		mux,

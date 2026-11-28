@@ -588,6 +588,46 @@ func TestAuthorizerTableDrivenMatrix(t *testing.T) {
 			targetScope: paymentServiceScope,
 			wantAllowed: true,
 		},
+		{
+			name:  "SERVICE_LEAD allowed secretref.resolve on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleServiceLead, ScopeType: ScopeService, ScopeID: paymentServiceID},
+			},
+			verb:        VerbSecretRefResolve,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "ENV_ADMIN allowed secretref.resolve on Resource",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleEnvAdmin, ScopeType: ScopeEnvironment, ScopeID: uatEnvID},
+			},
+			verb:        VerbSecretRefResolve,
+			targetScope: paymentsDBScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "DEVELOPER denied secretref.resolve on Resource",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbSecretRefResolve,
+			targetScope: paymentsDBScope,
+			wantAllowed: false,
+		},
+		{
+			name:  "VIEWER denied secretref.resolve on Resource",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleViewer, ScopeType: ScopeOrg, ScopeID: orgID},
+			},
+			verb:        VerbSecretRefResolve,
+			targetScope: paymentsDBScope,
+			wantAllowed: false,
+		},
 	}
 
 	for _, tt := range tests {
