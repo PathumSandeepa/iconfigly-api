@@ -6,24 +6,35 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"time"
 )
 
 const (
-	defaultPort              = "8080"
-	defaultSessionCookieName = "iconfigly_session"
-	defaultSessionTTLHours   = 24
-	developmentEnv           = "development"
-	masterKeyBytes           = 32
-	developmentMasterKeySeed = "iconfigly-development-master-key"
+	defaultPort                 = "8080"
+	defaultSessionCookieName    = "iconfigly_session"
+	defaultSessionTTLHours      = 24
+	defaultSMTPHost             = "localhost"
+	defaultSMTPPort             = 1025
+	defaultSMTPFrom             = "noreply@iconfigly.local"
+	defaultRunEmbeddedWorker    = true
+	defaultWorkerPollIntervalMs = 2000
+	developmentEnv              = "development"
+	masterKeyBytes              = 32
+	developmentMasterKeySeed    = "iconfigly-development-master-key"
 )
 
 type Config struct {
-	DatabaseURL       string
-	Port              string
-	Env               string
-	SessionCookieName string
-	SessionTTLHours   int
-	MasterKeyHex      string
+	DatabaseURL        string
+	Port               string
+	Env                string
+	SessionCookieName  string
+	SessionTTLHours    int
+	MasterKeyHex       string
+	SMTPHost           string
+	SMTPPort           int
+	SMTPFrom           string
+	RunEmbeddedWorker  bool
+	WorkerPollInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -45,13 +56,33 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	smtpPort, err := loadSMTPPort()
+	if err != nil {
+		return Config{}, err
+	}
+
+	runEmbeddedWorker, err := loadRunEmbeddedWorker()
+	if err != nil {
+		return Config{}, err
+	}
+
+	workerPollInterval, err := loadWorkerPollInterval()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		DatabaseURL:       databaseURL,
-		Port:              getEnv("PORT", defaultPort),
-		Env:               env,
-		SessionCookieName: getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
-		SessionTTLHours:   sessionTTLHours,
-		MasterKeyHex:      masterKeyHex,
+		DatabaseURL:        databaseURL,
+		Port:               getEnv("PORT", defaultPort),
+		Env:                env,
+		SessionCookieName:  getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
+		SessionTTLHours:    sessionTTLHours,
+		MasterKeyHex:       masterKeyHex,
+		SMTPHost:           getEnv("ICONFIGLY_SMTP_HOST", defaultSMTPHost),
+		SMTPPort:           smtpPort,
+		SMTPFrom:           getEnv("ICONFIGLY_SMTP_FROM", defaultSMTPFrom),
+		RunEmbeddedWorker:  runEmbeddedWorker,
+		WorkerPollInterval: workerPollInterval,
 	}, nil
 }
 
@@ -101,4 +132,46 @@ func defaultMasterKeyHex(env string) (string, error) {
 	sum := sha256.Sum256([]byte(developmentMasterKeySeed))
 
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func loadSMTPPort() (int, error) {
+	raw := os.Getenv("ICONFIGLY_SMTP_PORT")
+	if raw == "" {
+		return defaultSMTPPort, nil
+	}
+
+	port, err := strconv.Atoi(raw)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, errors.New("ICONFIGLY_SMTP_PORT must be an integer between 1 and 65535")
+	}
+
+	return port, nil
+}
+
+func loadRunEmbeddedWorker() (bool, error) {
+	raw := os.Getenv("ICONFIGLY_RUN_EMBEDDED_WORKER")
+	if raw == "" {
+		return defaultRunEmbeddedWorker, nil
+	}
+
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, errors.New("ICONFIGLY_RUN_EMBEDDED_WORKER must be a boolean")
+	}
+
+	return enabled, nil
+}
+
+func loadWorkerPollInterval() (time.Duration, error) {
+	raw := os.Getenv("ICONFIGLY_WORKER_POLL_MS")
+	if raw == "" {
+		return defaultWorkerPollIntervalMs * time.Millisecond, nil
+	}
+
+	ms, err := strconv.Atoi(raw)
+	if err != nil || ms <= 0 {
+		return 0, errors.New("ICONFIGLY_WORKER_POLL_MS must be a positive integer")
+	}
+
+	return time.Duration(ms) * time.Millisecond, nil
 }
