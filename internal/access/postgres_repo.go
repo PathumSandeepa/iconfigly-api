@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -303,4 +304,261 @@ func scanRoleBinding(scanner pgx.Row) (*RoleBinding, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// NewPostgresAccessRequestRepository creates a PostgreSQL-backed AccessRequestRepository.
+func NewPostgresAccessRequestRepository(txManager *database.TxManager) AccessRequestRepository {
+	return &postgresRepository{txManager: txManager}
+}
+
+func (r *postgresRepository) CreateRequest(ctx context.Context, req *AccessRequest) error {
+	conn := r.txManager.Conn(ctx)
+
+	if req.ID == uuid.Nil {
+		req.ID = uuid.Must(uuid.NewV7())
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if req.CreatedAt.IsZero() {
+		req.CreatedAt = now
+	}
+	if req.UpdatedAt.IsZero() {
+		req.UpdatedAt = now
+	}
+
+	query := `
+		INSERT INTO access_requests (
+			id, organization_id, project_id, environment_id, requester_user_id,
+			scope_type, scope_id, requested_role, duration_minutes, reason,
+			status, reviewed_by, review_comment, reviewed_at,
+			role_binding_id, secret_lease_id, expires_at, revoked_at,
+			created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, $5,
+			$6, $7, $8, $9, $10,
+			$11, $12, $13, $14,
+			$15, $16, $17, $18,
+			$19, $20
+		)
+	`
+
+	_, err := conn.Exec(ctx, query,
+		req.ID, req.OrganizationID, req.ProjectID, req.EnvironmentID, req.RequesterUserID,
+		string(req.ScopeType), req.ScopeID, string(req.RequestedRole), req.DurationMinutes, req.Reason,
+		string(req.Status), req.ReviewedBy, req.ReviewComment, req.ReviewedAt,
+		req.RoleBindingID, req.SecretLeaseID, req.ExpiresAt, req.RevokedAt,
+		req.CreatedAt, req.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert access request: %w", err)
+	}
+
+	return nil
+}
+
+func (r *postgresRepository) GetRequestByID(ctx context.Context, orgID, projectID, requestID uuid.UUID) (*AccessRequest, error) {
+	conn := r.txManager.Conn(ctx)
+
+	query := accessRequestSelectCols + `
+		WHERE organization_id = $1 AND project_id = $2 AND id = $3
+	`
+	req, err := scanAccessRequest(conn.QueryRow(ctx, query, orgID, projectID, requestID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, apperror.NotFound("access request")
+		}
+		return nil, fmt.Errorf("get access request by id: %w", err)
+	}
+
+	return req, nil
+}
+
+func (r *postgresRepository) ListRequestsByProject(
+	ctx context.Context,
+	orgID, projectID uuid.UUID,
+	filter ListAccessRequestsFilter,
+) ([]*AccessRequest, error) {
+	conn := r.txManager.Conn(ctx)
+
+	query := accessRequestSelectCols + `
+		WHERE organization_id = $1 AND project_id = $2
+	`
+	args := []any{orgID, projectID}
+	argIdx := 3
+
+	if filter.EnvironmentID != nil {
+		query += fmt.Sprintf(" AND environment_id = $%d", argIdx)
+		args = append(args, *filter.EnvironmentID)
+		argIdx++
+	}
+	if filter.Status != nil {
+		query += fmt.Sprintf(" AND status = $%d", argIdx)
+		args = append(args, string(*filter.Status))
+		argIdx++
+	}
+
+	query += " ORDER BY created_at DESC"
+
+	rows, err := conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list access requests: %w", err)
+	}
+	defer rows.Close()
+
+	var result []*AccessRequest
+	for rows.Next() {
+		req, err := scanAccessRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, req)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate access requests: %w", err)
+	}
+
+	return result, nil
+}
+
+func (r *postgresRepository) UpdateRequest(ctx context.Context, req *AccessRequest) error {
+	conn := r.txManager.Conn(ctx)
+	req.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+
+	query := `
+		UPDATE access_requests
+		SET status = $3,
+		    reviewed_by = $4,
+		    review_comment = $5,
+		    reviewed_at = $6,
+		    role_binding_id = $7,
+		    secret_lease_id = $8,
+		    expires_at = $9,
+		    revoked_at = $10,
+		    updated_at = $11
+		WHERE organization_id = $1 AND id = $2
+	`
+	tag, err := conn.Exec(ctx, query,
+		req.OrganizationID,
+		req.ID,
+		string(req.Status),
+		req.ReviewedBy,
+		req.ReviewComment,
+		req.ReviewedAt,
+		req.RoleBindingID,
+		req.SecretLeaseID,
+		req.ExpiresAt,
+		req.RevokedAt,
+		req.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("update access request: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.NotFound("access request")
+	}
+
+	return nil
+}
+
+func (r *postgresRepository) FindOverdueActiveRequests(ctx context.Context, now time.Time, limit int) ([]*AccessRequest, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+
+	conn := r.txManager.Conn(ctx)
+	query := accessRequestSelectCols + `
+		WHERE status = 'ACTIVE' AND expires_at IS NOT NULL AND expires_at <= $1
+		ORDER BY expires_at ASC
+		LIMIT $2
+		FOR UPDATE SKIP LOCKED
+	`
+
+	rows, err := conn.Query(ctx, query, now.UTC(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("find overdue active access requests: %w", err)
+	}
+	defer rows.Close()
+
+	var result []*AccessRequest
+	for rows.Next() {
+		req, err := scanAccessRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, req)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate overdue access requests: %w", err)
+	}
+
+	return result, nil
+}
+
+const accessRequestSelectCols = `
+	SELECT id, organization_id, project_id, environment_id, requester_user_id,
+	       scope_type, scope_id, requested_role, duration_minutes, reason,
+	       status, reviewed_by, review_comment, reviewed_at,
+	       role_binding_id, secret_lease_id, expires_at, revoked_at,
+	       created_at, updated_at
+	FROM access_requests
+`
+
+func scanAccessRequest(scanner pgx.Row) (*AccessRequest, error) {
+	var req AccessRequest
+	var rawScopeType, rawRole, rawStatus string
+
+	err := scanner.Scan(
+		&req.ID, &req.OrganizationID, &req.ProjectID, &req.EnvironmentID, &req.RequesterUserID,
+		&rawScopeType, &req.ScopeID, &rawRole, &req.DurationMinutes, &req.Reason,
+		&rawStatus, &req.ReviewedBy, &req.ReviewComment, &req.ReviewedAt,
+		&req.RoleBindingID, &req.SecretLeaseID, &req.ExpiresAt, &req.RevokedAt,
+		&req.CreatedAt, &req.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	req.ScopeType = ScopeType(rawScopeType)
+	req.RequestedRole = RoleName(rawRole)
+	req.Status = AccessRequestStatus(rawStatus)
+	return &req, nil
+}
+
+type postgresOutboxEnqueuer struct {
+	txManager *database.TxManager
+}
+
+// NewPostgresOutboxEnqueuer writes access request lifecycle events to outbox_events.
+func NewPostgresOutboxEnqueuer(txManager *database.TxManager) OutboxEnqueuer {
+	return &postgresOutboxEnqueuer{txManager: txManager}
+}
+
+func (o *postgresOutboxEnqueuer) Enqueue(ctx context.Context, event OutboxEventInput) error {
+	conn := o.txManager.Conn(ctx)
+
+	payload := event.Payload
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal outbox payload: %w", err)
+	}
+
+	query := `
+		INSERT INTO outbox_events (
+			id, organization_id, project_id, environment_id, event_type, payload
+		) VALUES ($1, $2, $3, $4, $5, $6)
+	`
+	if _, err := conn.Exec(ctx, query,
+		uuid.Must(uuid.NewV7()),
+		event.OrganizationID,
+		event.ProjectID,
+		event.EnvironmentID,
+		event.EventType,
+		payloadBytes,
+	); err != nil {
+		return fmt.Errorf("insert outbox event: %w", err)
+	}
+
+	return nil
 }

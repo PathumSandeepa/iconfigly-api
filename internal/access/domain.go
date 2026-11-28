@@ -1,8 +1,10 @@
 package access
 
 import (
+	"strings"
 	"time"
 
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
 	"github.com/google/uuid"
 )
 
@@ -30,6 +32,8 @@ const (
 	VerbChangeApply      PermissionVerb = "change.apply"
 	VerbAccessRead       PermissionVerb = "access.read"
 	VerbAccessManage     PermissionVerb = "access.manage"
+	VerbAccessRequest    PermissionVerb = "access.request"
+	VerbAccessApprove    PermissionVerb = "access.approve"
 	VerbAuditRead        PermissionVerb = "audit.read"
 )
 
@@ -201,7 +205,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 	case RoleEnvAdmin:
 		switch verb {
 		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbSecretRefResolve,
-			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAuditRead:
+			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAccessRequest, VerbAccessApprove, VerbAuditRead:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeEnvironment || targetScopeType == ScopeResource
@@ -212,7 +216,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 	case RoleServiceLead:
 		switch verb {
 		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbSecretRefResolve,
-			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAuditRead:
+			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAccessRequest, VerbAccessApprove, VerbAuditRead:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeService
@@ -222,7 +226,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleDeveloper:
 		switch verb {
-		case VerbCatalogRead, VerbConfigRead, VerbChangeRequest, VerbAccessRead:
+		case VerbCatalogRead, VerbConfigRead, VerbChangeRequest, VerbAccessRead, VerbAccessRequest:
 			return true
 		default:
 			return false
@@ -230,7 +234,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleViewer:
 		switch verb {
-		case VerbCatalogRead, VerbConfigRead, VerbAccessRead, VerbAuditRead:
+		case VerbCatalogRead, VerbConfigRead, VerbAccessRead, VerbAccessRequest, VerbAuditRead:
 			return true
 		default:
 			return false
@@ -266,4 +270,137 @@ func IsValidSubjectType(st SubjectType) bool {
 	default:
 		return false
 	}
+}
+
+const (
+	minTempAccessDurationMinutes = 15
+	maxTempAccessDurationMinutes = 1440
+	minAccessReasonLength        = 10
+	maxAccessReasonLength        = 2000
+)
+
+type AccessRequestStatus string
+
+const (
+	AccessRequestPending  AccessRequestStatus = "PENDING"
+	AccessRequestActive   AccessRequestStatus = "ACTIVE"
+	AccessRequestRejected AccessRequestStatus = "REJECTED"
+	AccessRequestExpired  AccessRequestStatus = "EXPIRED"
+	AccessRequestRevoked  AccessRequestStatus = "REVOKED"
+)
+
+func IsValidAccessRequestStatus(st AccessRequestStatus) bool {
+	switch st {
+	case AccessRequestPending, AccessRequestActive, AccessRequestRejected, AccessRequestExpired, AccessRequestRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+func IsValidTemporaryRole(role RoleName) bool {
+	switch role {
+	case RoleViewer, RoleDeveloper, RoleServiceLead:
+		return true
+	default:
+		return false
+	}
+}
+
+func IsValidAccessRequestScopeType(st ScopeType) bool {
+	switch st {
+	case ScopeEnvironment, ScopeService, ScopeResource:
+		return true
+	default:
+		return false
+	}
+}
+
+// AccessRequest represents a request for time-boxed RBAC elevation on an Environment, Service, or Resource.
+type AccessRequest struct {
+	ID              uuid.UUID           `json:"id"`
+	OrganizationID  uuid.UUID           `json:"organization_id"`
+	ProjectID       uuid.UUID           `json:"project_id"`
+	EnvironmentID   uuid.UUID           `json:"environment_id"`
+	RequesterUserID uuid.UUID           `json:"requester_user_id"`
+	ScopeType       ScopeType           `json:"scope_type"`
+	ScopeID         uuid.UUID           `json:"scope_id"`
+	RequestedRole   RoleName            `json:"requested_role"`
+	DurationMinutes int                 `json:"duration_minutes"`
+	Reason          string              `json:"reason"`
+	Status          AccessRequestStatus `json:"status"`
+	ReviewedBy      *uuid.UUID          `json:"reviewed_by,omitempty"`
+	ReviewComment   string              `json:"review_comment,omitempty"`
+	ReviewedAt      *time.Time          `json:"reviewed_at,omitempty"`
+	RoleBindingID   *uuid.UUID          `json:"role_binding_id,omitempty"`
+	SecretLeaseID   *string             `json:"secret_lease_id,omitempty"`
+	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
+	RevokedAt       *time.Time          `json:"revoked_at,omitempty"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+}
+
+// NewAccessRequest constructs and validates a pending time-boxed access request.
+func NewAccessRequest(
+	orgID, projectID, envID, requesterUserID uuid.UUID,
+	scopeType ScopeType,
+	scopeID uuid.UUID,
+	requestedRole RoleName,
+	durationMinutes int,
+	reason string,
+) (*AccessRequest, error) {
+	fieldErrors := make(map[string]string)
+
+	if envID == uuid.Nil {
+		fieldErrors["environment_id"] = "is required"
+	}
+	if !IsValidAccessRequestScopeType(scopeType) {
+		fieldErrors["scope_type"] = "must be ENVIRONMENT, SERVICE, or RESOURCE"
+	}
+	if scopeID == uuid.Nil {
+		fieldErrors["scope_id"] = "is required"
+	}
+	if !IsValidTemporaryRole(requestedRole) {
+		fieldErrors["requested_role"] = "must be VIEWER, DEVELOPER, or SERVICE_LEAD"
+	}
+	if durationMinutes < minTempAccessDurationMinutes || durationMinutes > maxTempAccessDurationMinutes {
+		fieldErrors["duration_minutes"] = "must be between 15 and 1440 minutes"
+	}
+
+	trimmedReason := strings.TrimSpace(reason)
+	if len(trimmedReason) < minAccessReasonLength || len(trimmedReason) > maxAccessReasonLength {
+		fieldErrors["reason"] = "must be between 10 and 2000 characters"
+	}
+
+	if len(fieldErrors) > 0 {
+		return nil, apperror.Validation("invalid temporary access request", fieldErrors)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	return &AccessRequest{
+		ID:              uuid.Must(uuid.NewV7()),
+		OrganizationID:  orgID,
+		ProjectID:       projectID,
+		EnvironmentID:   envID,
+		RequesterUserID: requesterUserID,
+		ScopeType:       scopeType,
+		ScopeID:         scopeID,
+		RequestedRole:   requestedRole,
+		DurationMinutes: durationMinutes,
+		Reason:          trimmedReason,
+		Status:          AccessRequestPending,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}, nil
+}
+
+// ValidateApproval enforces pending state and Separation of Duties (approver != requester).
+func (r *AccessRequest) ValidateApproval(approverID uuid.UUID, _ time.Time) error {
+	if r.Status != AccessRequestPending {
+		return apperror.Conflict("only pending access requests can be reviewed")
+	}
+	if approverID == r.RequesterUserID {
+		return apperror.SeparationOfDuties("separation of duties prohibits approving or rejecting your own temporary access request")
+	}
+	return nil
 }

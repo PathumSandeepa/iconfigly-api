@@ -100,6 +100,12 @@ func TestAccessRoutesAreRegistered(t *testing.T) {
 	if recInspect.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unauthenticated request on access inspect, got %d", recInspect.Code)
 	}
+
+	recTempAccess := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recTempAccess, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/access-requests", nil))
+	if recTempAccess.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on access-requests, got %d", recTempAccess.Code)
+	}
 }
 
 func TestAuthAndUserRoutesAreRegistered(t *testing.T) {
