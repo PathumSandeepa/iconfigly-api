@@ -147,6 +147,95 @@ func (r *postgresRepository) ListByProject(
 	return services, nil
 }
 
+func (r *postgresRepository) GetContextMetrics(
+	ctx context.Context,
+	orgID, projectID, serviceID, envID uuid.UUID,
+) (ContextMetrics, error) {
+	conn := r.txManager.Conn(ctx)
+
+	const query = `
+		SELECT
+			COALESCE((
+				SELECT MAX(ci.current_version_number)
+				FROM config_items ci
+				WHERE ci.organization_id = $1
+				  AND ci.project_id = $2
+				  AND ci.service_id = $3
+				  AND ci.environment_id = $4
+				  AND ci.is_deleted = FALSE
+			), 0)::int AS active_config_version,
+			(
+				SELECT COUNT(*)::int
+				FROM secret_refs sr
+				WHERE sr.organization_id = $1
+				  AND sr.project_id = $2
+				  AND sr.environment_id = $4
+				  AND (
+					sr.service_id = $3
+					OR sr.resource_id IN (
+						SELECT b.resource_id
+						FROM service_resource_bindings b
+						WHERE b.organization_id = $1
+						  AND b.service_id = $3
+						  AND b.environment_id = $4
+					)
+				  )
+			) AS secret_ref_count,
+			(
+				SELECT COUNT(*)::int
+				FROM change_requests cr
+				WHERE cr.organization_id = $1
+				  AND cr.project_id = $2
+				  AND cr.environment_id = $4
+				  AND cr.status IN ('DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'APPLYING')
+				  AND (
+					(cr.target_type = 'SERVICE_CONFIG' AND cr.target_id = $3)
+					OR (
+						cr.target_type = 'RESOURCE_METADATA'
+						AND cr.target_id IN (
+							SELECT b.resource_id
+							FROM service_resource_bindings b
+							WHERE b.organization_id = $1
+							  AND b.service_id = $3
+							  AND b.environment_id = $4
+						)
+					)
+					OR (
+						cr.target_type = 'SECRET_ROTATION'
+						AND cr.target_id IN (
+							SELECT sr.id
+							FROM secret_refs sr
+							WHERE sr.organization_id = $1
+							  AND sr.project_id = $2
+							  AND sr.environment_id = $4
+							  AND (
+								sr.service_id = $3
+								OR sr.resource_id IN (
+									SELECT b.resource_id
+									FROM service_resource_bindings b
+									WHERE b.organization_id = $1
+									  AND b.service_id = $3
+									  AND b.environment_id = $4
+								)
+							  )
+						)
+					)
+				  )
+			) AS pending_changes_count
+	`
+
+	var metrics ContextMetrics
+	if err := conn.QueryRow(ctx, query, orgID, projectID, serviceID, envID).Scan(
+		&metrics.ActiveConfigVersion,
+		&metrics.SecretRefCount,
+		&metrics.PendingChangesCount,
+	); err != nil {
+		return ContextMetrics{}, fmt.Errorf("query service context metrics: %w", err)
+	}
+
+	return metrics, nil
+}
+
 func scanService(row pgx.Row) (*Service, error) {
 	var s Service
 	var rawSlug string

@@ -1,0 +1,900 @@
+openapi: 3.1.0
+info:
+  title: Iconfigly API
+  version: 2.0.0
+  description: |
+    Environment-aware Configuration, Secret Reference, Dependency Topology, Change Governance,
+    Blast-Radius Impact Analysis, and Notification Platform API (Phase 1 + Phase 2).
+servers:
+  - url: http://localhost:8080
+    description: Local Docker Compose API Server
+
+tags:
+  - name: System
+  - name: Auth
+  - name: Organizations & Users
+  - name: Teams
+  - name: Projects & Environments
+  - name: Catalog & Topology
+  - name: Access & Temporary Leases
+  - name: Audit
+  - name: Versioned Configs
+  - name: Secret References
+  - name: Change Requests & Governance
+  - name: Notifications
+
+security:
+  - SessionCookie: []
+  - BearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Healthy
+  /ready:
+    get:
+      tags: [System]
+      summary: Readiness probe (checks PostgreSQL connectivity)
+      security: []
+      responses:
+        "200":
+          description: Ready
+        "503":
+          $ref: "#/components/responses/ProblemError"
+
+  /api/v1/setup/status:
+    get:
+      tags: [Auth]
+      summary: Check initial platform setup status
+      security: []
+      responses:
+        "200":
+          description: Setup status
+  /api/v1/auth/setup-status:
+    get:
+      tags: [Auth]
+      summary: Alias for setup status
+      security: []
+      responses:
+        "200":
+          description: Setup status
+  /api/v1/setup/initialize:
+    post:
+      tags: [Auth]
+      summary: Initialize first organization and super-admin user
+      security: []
+      responses:
+        "201":
+          description: Initialized
+        "409":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/auth/setup:
+    post:
+      tags: [Auth]
+      summary: Alias for initial setup
+      security: []
+      responses:
+        "201":
+          description: Initialized
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with email and password
+      security: []
+      responses:
+        "200":
+          description: Authenticated session established
+        "401":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current session
+      responses:
+        "204":
+          description: Logged out
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Return current authenticated user and team memberships
+      responses:
+        "200":
+          description: Current actor profile
+        "401":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/auth/tokens:
+    get:
+      tags: [Auth]
+      summary: List personal access tokens for current user
+      responses:
+        "200":
+          description: PAT list
+    post:
+      tags: [Auth]
+      summary: Issue a new personal access token
+      responses:
+        "201":
+          description: Created token (plaintext shown once)
+  /api/v1/auth/tokens/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke a personal access token
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "204":
+          description: Token revoked
+
+  /api/v1/organizations/{id}:
+    get:
+      tags: [Organizations & Users]
+      summary: Get organization metadata
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "200":
+          description: Organization
+    patch:
+      tags: [Organizations & Users]
+      summary: Update organization settings
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "200":
+          description: Updated organization
+
+  /api/v1/users:
+    get:
+      tags: [Organizations & Users]
+      summary: List organization users
+      responses:
+        "200":
+          description: User list
+    post:
+      tags: [Organizations & Users]
+      summary: Create organization user
+      responses:
+        "201":
+          description: Created user
+  /api/v1/users/{id}/status:
+    patch:
+      tags: [Organizations & Users]
+      summary: Enable or disable user account
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "200":
+          description: Updated user status
+
+  /api/v1/teams:
+    get:
+      tags: [Teams]
+      summary: List teams in organization
+      responses:
+        "200":
+          description: Team list
+    post:
+      tags: [Teams]
+      summary: Create a team
+      responses:
+        "201":
+          description: Created team
+  /api/v1/teams/{teamID}:
+    get:
+      tags: [Teams]
+      summary: Get team details and members
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Team details
+  /api/v1/teams/{teamID}/members:
+    post:
+      tags: [Teams]
+      summary: Add member to team
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "201":
+          description: Member added
+  /api/v1/teams/{teamID}/members/{userID}:
+    delete:
+      tags: [Teams]
+      summary: Remove member from team
+      parameters:
+        - name: teamID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: userID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Member removed
+
+  /api/v1/projects:
+    get:
+      tags: [Projects & Environments]
+      summary: List projects
+      responses:
+        "200":
+          description: Project list
+    post:
+      tags: [Projects & Environments]
+      summary: Create a project with default environments
+      responses:
+        "201":
+          description: Created project
+  /api/v1/projects/{projectID}:
+    get:
+      tags: [Projects & Environments]
+      summary: Get project details
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Project details
+  /api/v1/projects/{projectID}/environments:
+    get:
+      tags: [Projects & Environments]
+      summary: List project environments
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Environment list
+  /api/v1/projects/{projectID}/environments/{envID}:
+    patch:
+      tags: [Projects & Environments]
+      summary: Update environment governance policy (e.g., required approvals)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: envID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated environment
+
+  /api/v1/projects/{projectID}/resources:
+    get:
+      tags: [Catalog & Topology]
+      summary: List resources in project
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Resource list
+    post:
+      tags: [Catalog & Topology]
+      summary: Register a resource
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Created resource
+  /api/v1/projects/{projectID}/resources/{resourceID}:
+    get:
+      tags: [Catalog & Topology]
+      summary: Get resource details and current version
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: resourceID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resource details
+
+  /api/v1/projects/{projectID}/services:
+    get:
+      tags: [Catalog & Topology]
+      summary: List services in project
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Service list
+    post:
+      tags: [Catalog & Topology]
+      summary: Register a service
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Created service
+  /api/v1/projects/{projectID}/services/{serviceSlug}/context:
+    get:
+      tags: [Catalog & Topology]
+      summary: Single-pane service environment context including Phase 2 config, secret ref, and pending change metrics
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: serviceSlug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: env
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Service context view
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/ServiceContextView"
+
+  /api/v1/projects/{projectID}/bindings:
+    post:
+      tags: [Catalog & Topology]
+      summary: Bind service to resource in an environment
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Created binding
+  /api/v1/projects/{projectID}/bindings/{bindingID}:
+    delete:
+      tags: [Catalog & Topology]
+      summary: Remove service-resource binding
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Binding removed
+  /api/v1/projects/{projectID}/dependencies:
+    post:
+      tags: [Catalog & Topology]
+      summary: Create service dependency edge
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Dependency added
+  /api/v1/projects/{projectID}/graph:
+    get:
+      tags: [Catalog & Topology]
+      summary: Project topology graph (services, resources, bindings, dependencies)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Project topology graph
+
+  /api/v1/projects/{projectID}/access/bindings:
+    get:
+      tags: [Access & Temporary Leases]
+      summary: List RBAC role bindings in project
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Role bindings
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Grant RBAC role binding
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Role binding granted
+  /api/v1/projects/{projectID}/access/bindings/{bindingID}:
+    delete:
+      tags: [Access & Temporary Leases]
+      summary: Revoke RBAC role binding
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: bindingID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Role binding revoked
+  /api/v1/projects/{projectID}/access/inspect:
+    get:
+      tags: [Access & Temporary Leases]
+      summary: Inspect caller effective role and permissions for a scope
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Effective permissions summary
+  /api/v1/projects/{projectID}/access-requests:
+    get:
+      tags: [Access & Temporary Leases]
+      summary: List temporary time-boxed access requests (`catalog.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: env_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, ACTIVE, REJECTED, EXPIRED, REVOKED]
+      responses:
+        "200":
+          description: Access request list
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Submit temporary time-boxed access request (`access.request`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Access request created
+  /api/v1/projects/{projectID}/access-requests/{reqID}/review:
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Approve or reject temporary access request (`access.approve`, enforces separation of duties)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: reqID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Reviewed access request
+        "403":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/access-requests/{reqID}/revoke:
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Immediately revoke an active temporary access lease (`access.manage`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: reqID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Revoked access request
+
+  /api/v1/audit-logs:
+    get:
+      tags: [Audit]
+      summary: Query immutable tamper-evident audit logs
+      responses:
+        "200":
+          description: Audit entries
+  /api/v1/audit-logs/verify:
+    get:
+      tags: [Audit]
+      summary: Verify SHA-256 hash chain integrity
+      responses:
+        "200":
+          description: Chain verification result
+
+  /api/v1/projects/{projectID}/configs:
+    get:
+      tags: [Versioned Configs]
+      summary: List active versioned configuration items for service & environment (`config.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: service_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: env_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Active config items
+  /api/v1/projects/{projectID}/configs/{configItemID}/versions:
+    get:
+      tags: [Versioned Configs]
+      summary: List immutable version history for a config key (`config.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: configItemID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Version history
+  /api/v1/projects/{projectID}/configs/compare:
+    get:
+      tags: [Versioned Configs]
+      summary: Compare config keys of a service across two environments (`config.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: service_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: base_env_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: compare_env_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Environment comparison diff entries
+
+  /api/v1/projects/{projectID}/secret-refs:
+    get:
+      tags: [Secret References]
+      summary: List secret reference metadata pointers (`catalog.read`, never returns secret values)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Secret references
+    post:
+      tags: [Secret References]
+      summary: Register a new secret reference URI pointer (`catalog.write`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Created secret reference
+  /api/v1/projects/{projectID}/secret-refs/{secretRefID}/resolve:
+    post:
+      tags: [Secret References]
+      summary: Resolve ephemeral secret value via SecretProvider (`secretref.resolve`, audited without storing plaintext)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: secretRefID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resolved secret value and version metadata
+
+  /api/v1/projects/{projectID}/change-requests/preview-impact:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Compute live blast-radius impact preview without persisting (`change.request`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: ImpactReport preview
+  /api/v1/projects/{projectID}/change-requests:
+    get:
+      tags: [Change Requests & Governance]
+      summary: List change requests (`catalog.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: env_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: target_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Change request list
+    post:
+      tags: [Change Requests & Governance]
+      summary: Submit or save draft change request (`change.request`, supports Idempotency-Key)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: Idempotency-Key
+          in: header
+          schema:
+            type: string
+      responses:
+        "201":
+          description: Created change request
+  /api/v1/projects/{projectID}/change-requests/{changeID}:
+    get:
+      tags: [Change Requests & Governance]
+      summary: Get change request with impact snapshot and approval decisions (`catalog.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Change request details
+  /api/v1/projects/{projectID}/change-requests/{changeID}/submit:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Submit a DRAFT change request for approval (`change.request`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Submitted change request
+  /api/v1/projects/{projectID}/change-requests/{changeID}/decisions:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Record approval or rejection (`change.approve`, enforces separation of duties)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated change request and quorum status
+  /api/v1/projects/{projectID}/change-requests/{changeID}/apply:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Apply an APPROVED change request atomically (`change.apply`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Applied change request
+  /api/v1/projects/{projectID}/change-requests/{changeID}/rollback:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Roll back an APPLIED change request by creating a new forward restore version (`change.apply`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Rolled back change request
+  /api/v1/projects/{projectID}/change-requests/{changeID}/cancel:
+    post:
+      tags: [Change Requests & Governance]
+      summary: Cancel a DRAFT or PENDING_APPROVAL change request (`change.request`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Cancelled change request
+
+  /api/v1/projects/{projectID}/notification-rules:
+    get:
+      tags: [Notifications]
+      summary: List project notification routing rules (`catalog.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "200":
+          description: Notification rules
+    post:
+      tags: [Notifications]
+      summary: Create project notification rule (`access.manage`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Created notification rule
+  /api/v1/projects/{projectID}/notification-rules/{ruleID}:
+    delete:
+      tags: [Notifications]
+      summary: Delete project notification rule (`access.manage`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: ruleID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Rule deleted
+  /api/v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: List caller In-App notifications and unread count
+      parameters:
+        - name: unread_only
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: User notification inbox
+  /api/v1/notifications/{notificationID}/read:
+    patch:
+      tags: [Notifications]
+      summary: Mark an In-App notification as read
+      parameters:
+        - name: notificationID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated notification
+  /api/v1/notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark all unread notifications for the caller as read
+      responses:
+        "200":
+          description: Count of notifications marked read
+
+components:
+  securitySchemes:
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: iconfigly_session
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Personal Access Token (`icfg_...`)
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ProjectID:
+      name: projectID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    ProblemError:
+      description: RFC 9457 Problem Details error response
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+  schemas:
+    ProblemDetails:
+      type: object
+      required: [type, title, status, code, detail]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+        detail:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: object
+          additionalProperties:
+            type: string
+    ServiceContextView:
+      type: object
+      properties:
+        service:
+          type: object
+        owner_team:
+          type: object
+        environment:
+          type: object
+        bound_resources:
+          type: array
+          items:
+            type: object
+        upstream_dependencies:
+          type: array
+          items:
+            type: object
+        downstream_dependencies:
+          type: array
+          items:
+            type: object
+        caller_effective_role:
+          type: string
+        latest_audit_entry:
+          type: object
+        active_config_version:
+          type: integer
+        secret_ref_count:
+          type: integer
+        pending_changes_count:
+          type: integer

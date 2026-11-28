@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,20 +42,41 @@ func run(logger *slog.Logger) error {
 	}
 	defer db.Close()
 
-	appServer := server.New(cfg, db, logger)
+	rt, err := server.NewRuntime(cfg, db, logger)
+	if err != nil {
+		return fmt.Errorf("initialize server runtime: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var workerWG sync.WaitGroup
+	if cfg.RunEmbeddedWorker {
+		logger.Info("starting embedded background workers", "poll_interval", cfg.WorkerPollInterval.String())
+		workerWG.Add(2)
+		go func() {
+			defer workerWG.Done()
+			rt.OutboxWorker.Start(ctx)
+		}()
+		go func() {
+			defer workerWG.Done()
+			rt.ExpiryWorker.Start(ctx)
+		}()
+	}
+
 	serverErr := make(chan error, 1)
 	go func() {
 		logger.Info("iconfigly-api starting", "port", cfg.Port, "env", cfg.Env, "version", version.Current())
-		serverErr <- appServer.ListenAndServe()
+		serverErr <- rt.HTTPServer.ListenAndServe()
 	}()
 
+	var serveErr error
 	select {
 	case err := <-serverErr:
-		return fmt.Errorf("http server: %w", err)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr = fmt.Errorf("http server: %w", err)
+		}
+		stop()
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	}
@@ -62,8 +84,14 @@ func run(logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := appServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := rt.HTTPServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		workerWG.Wait()
 		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+
+	workerWG.Wait()
+	if serveErr != nil {
+		return serveErr
 	}
 
 	logger.Info("iconfigly-api stopped")

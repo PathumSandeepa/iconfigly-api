@@ -29,6 +29,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
 	"github.com/PathumSandeepa/iconfigly-api/internal/user"
+	"github.com/PathumSandeepa/iconfigly-api/internal/worker"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -57,7 +58,37 @@ func (a *serviceCheckerAdapter) ListByProject(ctx context.Context, orgID, projec
 	return summaries, nil
 }
 
+type Runtime struct {
+	HTTPServer   *http.Server
+	OutboxWorker *worker.OutboxWorker
+	ExpiryWorker *worker.ExpiryWorker
+}
+
 func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server {
+	rt, err := buildRuntime(cfg, db, logger, false)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("server runtime initialized with warning", slog.String("error", err.Error()))
+		}
+	}
+	return rt.HTTPServer
+}
+
+// NewRuntime wires all HTTP handlers and background workers using shared domain services.
+func NewRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*Runtime, error) {
+	return buildRuntime(cfg, db, logger, true)
+}
+
+// NewWorkers constructs standalone OutboxWorker and ExpiryWorker instances for cmd/worker.
+func NewWorkers(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*worker.OutboxWorker, *worker.ExpiryWorker, error) {
+	rt, err := buildRuntime(cfg, db, logger, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rt.OutboxWorker, rt.ExpiryWorker, nil
+}
+
+func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, strictCipher bool) (*Runtime, error) {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", health.Handler)
@@ -172,8 +203,14 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	changeHandler.RegisterRoutes(mux)
 
 	var envelopeCipher *crypto.EnvelopeCipher
+	var cipherErr error
 	if cfg.MasterKeyHex != "" {
-		if c, err := crypto.NewEnvelopeCipher(cfg.MasterKeyHex); err != nil {
+		c, err := crypto.NewEnvelopeCipher(cfg.MasterKeyHex)
+		if err != nil {
+			if strictCipher {
+				return nil, err
+			}
+			cipherErr = err
 			if logger != nil {
 				logger.Warn("invalid master key hex; envelope encryption disabled", slog.String("error", err.Error()))
 			}
@@ -198,6 +235,9 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	notifHandler := notification.NewHandler(notifSvc)
 	notifHandler.RegisterRoutes(mux)
 
+	outboxWorker := worker.NewOutboxWorker(notifSvc, cfg.WorkerPollInterval, 20, logger)
+	expiryWorker := worker.NewExpiryWorker(accessSvc, 30*time.Second, logger)
+
 	handler := httputil.Chain(
 		mux,
 		httputil.RecoverMiddleware(logger),
@@ -207,9 +247,13 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 		auth.CSRFMiddleware(),
 	)
 
-	return &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	return &Runtime{
+		HTTPServer: &http.Server{
+			Addr:              ":" + cfg.Port,
+			Handler:           handler,
+			ReadHeaderTimeout: 5 * time.Second,
+		},
+		OutboxWorker: outboxWorker,
+		ExpiryWorker: expiryWorker,
+	}, cipherErr
 }
