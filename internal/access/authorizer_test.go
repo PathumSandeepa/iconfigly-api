@@ -558,6 +558,36 @@ func TestAuthorizerTableDrivenMatrix(t *testing.T) {
 			targetScope: projectScope,
 			wantAllowed: true,
 		},
+		{
+			name:  "DEVELOPER allowed config.read on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbConfigRead,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "DEVELOPER denied config.write on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbConfigWrite,
+			targetScope: paymentServiceScope,
+			wantAllowed: false,
+		},
+		{
+			name:  "SERVICE_LEAD allowed config.write on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleServiceLead, ScopeType: ScopeService, ScopeID: paymentServiceID},
+			},
+			verb:        VerbConfigWrite,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
 	}
 
 	for _, tt := range tests {
