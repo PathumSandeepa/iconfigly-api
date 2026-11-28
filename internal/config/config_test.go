@@ -3,6 +3,9 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
 )
 
 const validMasterKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -16,6 +19,11 @@ func clearOptionalEnv(t *testing.T) {
 		"ICONFIGLY_SESSION_COOKIE",
 		"ICONFIGLY_SESSION_TTL_HOURS",
 		"ICONFIGLY_MASTER_KEY",
+		"ICONFIGLY_SMTP_HOST",
+		"ICONFIGLY_SMTP_PORT",
+		"ICONFIGLY_SMTP_FROM",
+		"ICONFIGLY_RUN_EMBEDDED_WORKER",
+		"ICONFIGLY_WORKER_POLL_MS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -68,6 +76,21 @@ func TestLoadUsesDefaults(t *testing.T) {
 	if len(cfg.MasterKeyHex) != 64 {
 		t.Fatalf("expected a 64-character development master key, got %d", len(cfg.MasterKeyHex))
 	}
+	if cfg.SMTPHost != "localhost" {
+		t.Fatalf("expected default SMTP host localhost, got %s", cfg.SMTPHost)
+	}
+	if cfg.SMTPPort != 1025 {
+		t.Fatalf("expected default SMTP port 1025, got %d", cfg.SMTPPort)
+	}
+	if cfg.SMTPFrom != "noreply@iconfigly.local" {
+		t.Fatalf("expected default SMTP from noreply@iconfigly.local, got %s", cfg.SMTPFrom)
+	}
+	if !cfg.RunEmbeddedWorker {
+		t.Fatal("expected embedded worker to be enabled by default")
+	}
+	if cfg.WorkerPollInterval != 2000*time.Millisecond {
+		t.Fatalf("expected default worker poll interval 2000ms, got %s", cfg.WorkerPollInterval)
+	}
 }
 
 func TestLoadReadsOverrides(t *testing.T) {
@@ -78,6 +101,11 @@ func TestLoadReadsOverrides(t *testing.T) {
 	t.Setenv("ICONFIGLY_SESSION_COOKIE", "custom_session")
 	t.Setenv("ICONFIGLY_SESSION_TTL_HOURS", "48")
 	t.Setenv("ICONFIGLY_MASTER_KEY", validMasterKey)
+	t.Setenv("ICONFIGLY_SMTP_HOST", "mailpit")
+	t.Setenv("ICONFIGLY_SMTP_PORT", "2525")
+	t.Setenv("ICONFIGLY_SMTP_FROM", "alerts@example.com")
+	t.Setenv("ICONFIGLY_RUN_EMBEDDED_WORKER", "false")
+	t.Setenv("ICONFIGLY_WORKER_POLL_MS", "500")
 
 	cfg, err := Load()
 	if err != nil {
@@ -85,7 +113,9 @@ func TestLoadReadsOverrides(t *testing.T) {
 	}
 
 	if cfg.Port != "9090" || cfg.Env != "production" || cfg.SessionCookieName != "custom_session" ||
-		cfg.SessionTTLHours != 48 || cfg.MasterKeyHex != validMasterKey {
+		cfg.SessionTTLHours != 48 || cfg.MasterKeyHex != validMasterKey ||
+		cfg.SMTPHost != "mailpit" || cfg.SMTPPort != 2525 || cfg.SMTPFrom != "alerts@example.com" ||
+		cfg.RunEmbeddedWorker || cfg.WorkerPollInterval != 500*time.Millisecond {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
@@ -106,6 +136,19 @@ func TestLoadDevelopmentMasterKeyIsDeterministic(t *testing.T) {
 
 	if first.MasterKeyHex != second.MasterKeyHex {
 		t.Fatal("expected the development master key to be stable between loads")
+	}
+
+	cipher, err := crypto.NewEnvelopeCipher(first.MasterKeyHex)
+	if err != nil {
+		t.Fatalf("expected development master key to initialize EnvelopeCipher: %v", err)
+	}
+	sealed, err := cipher.Encrypt([]byte("whsec_dev"))
+	if err != nil {
+		t.Fatalf("encrypt with dev cipher: %v", err)
+	}
+	opened, err := cipher.Decrypt(sealed)
+	if err != nil || string(opened) != "whsec_dev" {
+		t.Fatalf("decrypt with dev cipher: got %q, err %v", string(opened), err)
 	}
 }
 
@@ -153,6 +196,48 @@ func TestLoadRejectsInvalidSessionTTL(t *testing.T) {
 
 			if _, err := Load(); err == nil {
 				t.Fatalf("expected an error for TTL %q", value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidSMTPPort(t *testing.T) {
+	for _, value := range []string{"abc", "0", "-1", "65536", "1025.5"} {
+		t.Run(value, func(t *testing.T) {
+			clearOptionalEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("ICONFIGLY_SMTP_PORT", value)
+
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected an error for SMTP port %q", value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidRunEmbeddedWorker(t *testing.T) {
+	for _, value := range []string{"yes", "no", "invalid", "2"} {
+		t.Run(value, func(t *testing.T) {
+			clearOptionalEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("ICONFIGLY_RUN_EMBEDDED_WORKER", value)
+
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected an error for RunEmbeddedWorker %q", value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidWorkerPollInterval(t *testing.T) {
+	for _, value := range []string{"abc", "0", "-100", "2.5"} {
+		t.Run(value, func(t *testing.T) {
+			clearOptionalEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("ICONFIGLY_WORKER_POLL_MS", value)
+
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected an error for worker poll interval %q", value)
 			}
 		})
 	}

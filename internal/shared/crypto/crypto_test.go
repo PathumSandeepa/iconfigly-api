@@ -175,3 +175,164 @@ func TestHashTokenMatchesKnownSHA256Vector(t *testing.T) {
 		t.Fatal("expected HashToken to equal the SHA-256 digest")
 	}
 }
+
+const testEnvelopeKeyHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+func TestNewEnvelopeCipherRejectsInvalidMasterKey(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{"empty", ""},
+		{"too short", "00112233"},
+		{"too long", testEnvelopeKeyHex + "00"},
+		{"non-hex", strings.Repeat("g", 64)},
+		{"odd length", strings.Repeat("a", 63)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := NewEnvelopeCipher(tt.key); !errors.Is(err, ErrInvalidMasterKey) {
+				t.Fatalf("expected ErrInvalidMasterKey, got %v", err)
+			}
+		})
+	}
+}
+
+func TestEnvelopeCipherRoundTrip(t *testing.T) {
+	cipher, err := NewEnvelopeCipher(strings.ToUpper(testEnvelopeKeyHex))
+	if err != nil {
+		t.Fatalf("expected no error creating cipher, got %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		plaintext []byte
+	}{
+		{"webhook secret", []byte("whsec_live_super_secret_signing_key_12345")},
+		{"empty payload", []byte{}},
+		{"binary payload", []byte{0x00, 0xff, 0x10, 0x20, 0x7f}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			originalCopy := append([]byte(nil), tt.plaintext...)
+
+			sealed, err := cipher.Encrypt(tt.plaintext)
+			if err != nil {
+				t.Fatalf("expected no error encrypting, got %v", err)
+			}
+			if !bytes.Equal(tt.plaintext, originalCopy) {
+				t.Fatal("expected Encrypt not to mutate caller plaintext")
+			}
+			// 12-byte GCM nonce + 16-byte GCM tag + len(plaintext)
+			wantLen := 12 + 16 + len(tt.plaintext)
+			if len(sealed) != wantLen {
+				t.Fatalf("expected sealed length %d, got %d", wantLen, len(sealed))
+			}
+
+			opened, err := cipher.Decrypt(sealed)
+			if err != nil {
+				t.Fatalf("expected no error decrypting, got %v", err)
+			}
+			if !bytes.Equal(opened, originalCopy) {
+				t.Fatalf("expected decrypted %x, got %x", originalCopy, opened)
+			}
+		})
+	}
+}
+
+func TestEnvelopeCipherUsesRandomNonces(t *testing.T) {
+	cipher, err := NewEnvelopeCipher(testEnvelopeKeyHex)
+	if err != nil {
+		t.Fatalf("expected no error creating cipher, got %v", err)
+	}
+
+	plaintext := []byte("whsec_same_secret")
+	first, err := cipher.Encrypt(plaintext)
+	if err != nil {
+		t.Fatalf("encrypt first: %v", err)
+	}
+	second, err := cipher.Encrypt(plaintext)
+	if err != nil {
+		t.Fatalf("encrypt second: %v", err)
+	}
+
+	if bytes.Equal(first, second) {
+		t.Fatal("expected repeated encryption of same plaintext to produce distinct ciphertexts")
+	}
+	if bytes.Equal(first[:12], second[:12]) {
+		t.Fatal("expected distinct 12-byte random nonces")
+	}
+}
+
+func TestEnvelopeCipherRejectsTamperedOrInvalidCiphertext(t *testing.T) {
+	cipher, err := NewEnvelopeCipher(testEnvelopeKeyHex)
+	if err != nil {
+		t.Fatalf("expected no error creating cipher, got %v", err)
+	}
+
+	sealed, err := cipher.Encrypt([]byte("whsec_sensitive_value"))
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	flipByte := func(src []byte, index int) []byte {
+		cp := append([]byte(nil), src...)
+		cp[index] ^= 0x01
+		return cp
+	}
+
+	tests := []struct {
+		name       string
+		ciphertext []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"shorter than nonce", sealed[:11]},
+		{"shorter than nonce plus tag", sealed[:27]},
+		{"tampered nonce", flipByte(sealed, 0)},
+		{"tampered body", flipByte(sealed, 12)},
+		{"tampered gcm tag", flipByte(sealed, len(sealed)-1)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := cipher.Decrypt(tt.ciphertext); !errors.Is(err, ErrInvalidCiphertext) {
+				t.Fatalf("expected ErrInvalidCiphertext, got %v", err)
+			}
+		})
+	}
+}
+
+func TestEnvelopeCipherRejectsWrongKey(t *testing.T) {
+	encryptor, err := NewEnvelopeCipher(testEnvelopeKeyHex)
+	if err != nil {
+		t.Fatalf("create encryptor: %v", err)
+	}
+	wrongKeyHex := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+	decryptor, err := NewEnvelopeCipher(wrongKeyHex)
+	if err != nil {
+		t.Fatalf("create decryptor: %v", err)
+	}
+
+	sealed, err := encryptor.Encrypt([]byte("whsec_secret"))
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	if _, err := decryptor.Decrypt(sealed); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("expected ErrInvalidCiphertext when decrypting with wrong key, got %v", err)
+	}
+}
+
+func TestEnvelopeCipherGuardsNilReceiver(t *testing.T) {
+	var cipher *EnvelopeCipher
+
+	if _, err := cipher.Encrypt([]byte("abc")); err == nil {
+		t.Fatal("expected error when encrypting with nil EnvelopeCipher")
+	}
+	if _, err := cipher.Decrypt([]byte("abc")); err == nil {
+		t.Fatal("expected error when decrypting with nil EnvelopeCipher")
+	}
+}

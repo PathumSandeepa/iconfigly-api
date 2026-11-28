@@ -474,3 +474,126 @@ func TestNewPageResponseEncodesEmptyItemsAsArray(t *testing.T) {
 		t.Fatalf("unexpected body %s", body)
 	}
 }
+
+func TestExtractIdempotencyKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		header  string
+		set     bool
+		want    string
+		wantErr bool
+	}{
+		{
+			name:   "missing header returns empty string",
+			set:    false,
+			want:   "",
+			wantErr: false,
+		},
+		{
+			name:   "empty header returns empty string",
+			header: "",
+			set:    true,
+			want:   "",
+			wantErr: false,
+		},
+		{
+			name:   "valid uuid key",
+			header: "0192e226-9f44-7f1b-a951-8728d48bb789",
+			set:    true,
+			want:   "0192e226-9f44-7f1b-a951-8728d48bb789",
+		},
+		{
+			name:   "minimum length 8 printable ASCII",
+			header: "12345678",
+			set:    true,
+			want:   "12345678",
+		},
+		{
+			name:   "maximum length 128 printable ASCII",
+			header: strings.Repeat("a", 128),
+			set:    true,
+			want:   strings.Repeat("a", 128),
+		},
+		{
+			name:   "printable ASCII punctuation",
+			header: "req_key-2026:v1.0!~",
+			set:    true,
+			want:   "req_key-2026:v1.0!~",
+		},
+		{
+			name:    "too short 7 chars",
+			header:  "1234567",
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "too long 129 chars",
+			header:  strings.Repeat("a", 129),
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "whitespace only",
+			header:  "        ",
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "contains internal space",
+			header:  "idem key 123",
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "contains control character",
+			header:  "idem-key\t1234",
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "contains DEL 0x7f",
+			header:  "idem-key\x7f1234",
+			set:     true,
+			wantErr: true,
+		},
+		{
+			name:    "contains non-ASCII UTF-8",
+			header:  "idem-key-é1234",
+			set:     true,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/1/change-requests", nil)
+			if tt.set {
+				req.Header.Set(IdempotencyKeyHeader, tt.header)
+			}
+
+			got, err := ExtractIdempotencyKey(req)
+			if tt.wantErr {
+				if !apperror.HasCode(err, apperror.CodeValidationFailed) {
+					t.Fatalf("expected validation error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("expected %q, got %q", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestExtractIdempotencyKeyHandlesNilRequest(t *testing.T) {
+	got, err := ExtractIdempotencyKey(nil)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if got != "" {
+		t.Fatalf("expected empty string, got %q", got)
+	}
+}
