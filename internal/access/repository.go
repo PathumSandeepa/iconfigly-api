@@ -16,3 +16,31 @@ type AccessRepository interface {
 	FindActiveBindingsForActor(ctx context.Context, orgID uuid.UUID, userID uuid.UUID, teamIDs []uuid.UUID, scopes []ScopeRef, now time.Time) ([]*RoleBinding, error)
 	FindActiveBindingsForScopes(ctx context.Context, orgID uuid.UUID, scopes []ScopeRef, now time.Time) ([]*RoleBinding, error)
 }
+
+type ListAccessRequestsFilter struct {
+	EnvironmentID *uuid.UUID
+	Status        *AccessRequestStatus
+}
+
+// AccessRequestRepository persists and queries time-boxed temporary access requests.
+type AccessRequestRepository interface {
+	CreateRequest(ctx context.Context, req *AccessRequest) error
+	GetRequestByID(ctx context.Context, orgID, projectID, requestID uuid.UUID) (*AccessRequest, error)
+	ListRequestsByProject(ctx context.Context, orgID, projectID uuid.UUID, filter ListAccessRequestsFilter) ([]*AccessRequest, error)
+	UpdateRequest(ctx context.Context, req *AccessRequest) error
+	FindOverdueActiveRequests(ctx context.Context, now time.Time, limit int) ([]*AccessRequest, error)
+}
+
+// OutboxEventInput represents a durable event emitted inside the access transaction.
+type OutboxEventInput struct {
+	OrganizationID uuid.UUID
+	ProjectID      *uuid.UUID
+	EnvironmentID  *uuid.UUID
+	EventType      string
+	Payload        map[string]any
+}
+
+// OutboxEnqueuer writes temporary access lifecycle events to the transactional outbox.
+type OutboxEnqueuer interface {
+	Enqueue(ctx context.Context, event OutboxEventInput) error
+}

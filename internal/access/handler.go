@@ -34,6 +34,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access/bindings", h.GrantBinding)
 	mux.HandleFunc("DELETE /api/v1/projects/{projectID}/access/bindings/{bindingID}", h.RevokeBinding)
 	mux.HandleFunc("GET /api/v1/projects/{projectID}/access/inspect", h.InspectAccess)
+
+	mux.HandleFunc("GET /api/v1/projects/{projectID}/access-requests", h.HandleListAccessRequests)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests", h.HandleRequestAccess)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/review", h.HandleReviewAccess)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/revoke", h.HandleRevokeAccess)
 }
 
 func (h *Handler) ListBindings(w http.ResponseWriter, r *http.Request) {
@@ -244,4 +249,160 @@ func (h *Handler) resolveActor(r *http.Request) (Actor, error) {
 		TeamIDs:        []uuid.UUID{},
 		LeadTeamIDs:    []uuid.UUID{},
 	}, nil
+}
+
+func (h *Handler) HandleListAccessRequests(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, err := uuid.Parse(r.PathValue("projectID"))
+	if err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("invalid project id", map[string]string{
+			"projectID": "must be a valid UUID",
+		}))
+		return
+	}
+
+	var filter ListAccessRequestsFilter
+	if rawEnv := r.URL.Query().Get("env_id"); rawEnv != "" {
+		envID, err := uuid.Parse(rawEnv)
+		if err != nil {
+			httputil.WriteProblem(w, r, apperror.Validation("invalid env_id query parameter", map[string]string{
+				"env_id": "must be a valid UUID",
+			}))
+			return
+		}
+		filter.EnvironmentID = &envID
+	}
+	if rawStatus := r.URL.Query().Get("status"); rawStatus != "" {
+		st := AccessRequestStatus(rawStatus)
+		if !IsValidAccessRequestStatus(st) {
+			httputil.WriteProblem(w, r, apperror.Validation("invalid status query parameter", map[string]string{
+				"status": "must be PENDING, ACTIVE, REJECTED, EXPIRED, or REVOKED",
+			}))
+			return
+		}
+		filter.Status = &st
+	}
+
+	requests, err := h.svc.ListAccessRequests(r.Context(), actor, projectID, filter)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[[]*AccessRequest]{Data: requests})
+}
+
+func (h *Handler) HandleRequestAccess(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, err := uuid.Parse(r.PathValue("projectID"))
+	if err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("invalid project id", map[string]string{
+			"projectID": "must be a valid UUID",
+		}))
+		return
+	}
+
+	var cmd RequestAccessCmd
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("malformed JSON body", map[string]string{
+			"body": "could not decode request body",
+		}))
+		return
+	}
+
+	req, err := h.svc.RequestTemporaryAccess(r.Context(), actor, projectID, cmd)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusCreated, httputil.Envelope[*AccessRequest]{Data: req})
+}
+
+func (h *Handler) HandleReviewAccess(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, reqID, err := parseProjectAndAccessRequestID(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	var cmd ReviewAccessCmd
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("malformed JSON body", map[string]string{
+			"body": "could not decode request body",
+		}))
+		return
+	}
+
+	req, err := h.svc.ReviewTemporaryAccess(r.Context(), actor, projectID, reqID, cmd.Decision, cmd.Comment)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*AccessRequest]{Data: req})
+}
+
+func (h *Handler) HandleRevokeAccess(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, reqID, err := parseProjectAndAccessRequestID(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	var cmd RevokeAccessCmd
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			httputil.WriteProblem(w, r, apperror.Validation("malformed JSON body", map[string]string{
+				"body": "could not decode request body",
+			}))
+			return
+		}
+	}
+
+	req, err := h.svc.RevokeTemporaryAccess(r.Context(), actor, projectID, reqID, cmd.Reason)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*AccessRequest]{Data: req})
+}
+
+func parseProjectAndAccessRequestID(r *http.Request) (uuid.UUID, uuid.UUID, error) {
+	projectID, err := uuid.Parse(r.PathValue("projectID"))
+	if err != nil {
+		return uuid.Nil, uuid.Nil, apperror.Validation("invalid project id", map[string]string{
+			"projectID": "must be a valid UUID",
+		})
+	}
+	reqID, err := uuid.Parse(r.PathValue("reqID"))
+	if err != nil {
+		return uuid.Nil, uuid.Nil, apperror.Validation("invalid access request id", map[string]string{
+			"reqID": "must be a valid UUID",
+		})
+	}
+	return projectID, reqID, nil
 }

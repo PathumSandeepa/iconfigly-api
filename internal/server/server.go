@@ -69,8 +69,10 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	auditHandler.RegisterRoutes(mux)
 
 	accessRepo := access.NewPostgresRepository(txManager)
+	accessReqRepo := access.NewPostgresAccessRequestRepository(txManager)
+	accessOutbox := access.NewPostgresOutboxEnqueuer(txManager)
 	authorizer := access.NewAuthorizer(accessRepo)
-	accessSvc := access.NewService(accessRepo, authorizer, auditSvc, txManager)
+	accessSvc := access.NewServiceWithTemporaryAccess(accessRepo, accessReqRepo, authorizer, auditSvc, accessOutbox, txManager)
 	accessHandler := access.NewHandler(accessSvc)
 	accessHandler.RegisterRoutes(mux)
 

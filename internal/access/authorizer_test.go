@@ -1,7 +1,11 @@
 package access
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -9,6 +13,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -883,4 +888,294 @@ func TestAccessIntegrationPostgresRepoAndService(t *testing.T) {
 	}
 
 	_ = binding1
+}
+
+type memoryAccessReqRepo struct {
+	requests map[uuid.UUID]*AccessRequest
+}
+
+func newMemoryAccessReqRepo() *memoryAccessReqRepo {
+	return &memoryAccessReqRepo{requests: make(map[uuid.UUID]*AccessRequest)}
+}
+
+func (m *memoryAccessReqRepo) CreateRequest(_ context.Context, req *AccessRequest) error {
+	cp := *req
+	m.requests[req.ID] = &cp
+	return nil
+}
+
+func (m *memoryAccessReqRepo) GetRequestByID(_ context.Context, orgID, projectID, requestID uuid.UUID) (*AccessRequest, error) {
+	r, ok := m.requests[requestID]
+	if !ok || r.OrganizationID != orgID || r.ProjectID != projectID {
+		return nil, apperror.NotFound("access request")
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (m *memoryAccessReqRepo) ListRequestsByProject(_ context.Context, orgID, projectID uuid.UUID, filter ListAccessRequestsFilter) ([]*AccessRequest, error) {
+	var out []*AccessRequest
+	for _, r := range m.requests {
+		if r.OrganizationID != orgID || r.ProjectID != projectID {
+			continue
+		}
+		if filter.EnvironmentID != nil && r.EnvironmentID != *filter.EnvironmentID {
+			continue
+		}
+		if filter.Status != nil && r.Status != *filter.Status {
+			continue
+		}
+		cp := *r
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func (m *memoryAccessReqRepo) UpdateRequest(_ context.Context, req *AccessRequest) error {
+	if _, ok := m.requests[req.ID]; !ok {
+		return apperror.NotFound("access request")
+	}
+	cp := *req
+	m.requests[req.ID] = &cp
+	return nil
+}
+
+func (m *memoryAccessReqRepo) FindOverdueActiveRequests(_ context.Context, now time.Time, _ int) ([]*AccessRequest, error) {
+	var out []*AccessRequest
+	for _, r := range m.requests {
+		if r.Status == AccessRequestActive && r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			cp := *r
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+type memAccessOutbox struct {
+	events []OutboxEventInput
+}
+
+func (m *memAccessOutbox) Enqueue(_ context.Context, event OutboxEventInput) error {
+	m.events = append(m.events, event)
+	return nil
+}
+
+func TestTemporaryAccessValidationAndHTTPHandlers(t *testing.T) {
+	ctx := context.Background()
+	orgID := uuid.Must(uuid.NewV7())
+	projectID := uuid.Must(uuid.NewV7())
+	prodEnvID := uuid.Must(uuid.NewV7())
+	paymentsDBID := uuid.Must(uuid.NewV7())
+	charlieID := uuid.Must(uuid.NewV7())
+	aliceID := uuid.Must(uuid.NewV7())
+
+	accessRepo := newMemoryAccessRepo()
+	accessRepo.bindings = append(accessRepo.bindings, &RoleBinding{
+		ID:             uuid.Must(uuid.NewV7()),
+		OrganizationID: orgID,
+		SubjectType:    SubjectUser,
+		SubjectID:      aliceID,
+		RoleName:       RoleEnvAdmin,
+		ScopeType:      ScopeEnvironment,
+		ScopeID:        prodEnvID,
+	})
+	reqRepo := newMemoryAccessReqRepo()
+	outbox := &memAccessOutbox{}
+	authorizer := NewAuthorizer(accessRepo)
+	svc := NewServiceWithTemporaryAccess(accessRepo, reqRepo, authorizer, nil, outbox, database.NewTxManager(nil))
+	handler := NewHandler(svc)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	charlie := Actor{UserID: charlieID, OrganizationID: orgID}
+	alice := Actor{UserID: aliceID, OrganizationID: orgID}
+
+	// 1. Duration bounds (<15 or >1440) and short reason (<10 chars) are rejected.
+	if _, err := svc.RequestTemporaryAccess(ctx, charlie, projectID, RequestAccessCmd{
+		EnvironmentID:   prodEnvID,
+		ScopeType:       ScopeResource,
+		ScopeID:         paymentsDBID,
+		RequestedRole:   RoleViewer,
+		DurationMinutes: 10,
+		Reason:          "short",
+	}); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected VALIDATION_FAILED for invalid duration/reason, got %v", err)
+	}
+
+	// 2. Charlie has NO PROD access initially, yet can submit a temporary access request.
+	prodResScope := NewResourceScope(orgID, projectID, prodEnvID, paymentsDBID)
+	allowedBefore, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope)
+	if allowedBefore {
+		t.Fatal("expected Charlie to be denied PROD resource access before approval")
+	}
+
+	body, _ := json.Marshal(RequestAccessCmd{
+		EnvironmentID:   prodEnvID,
+		ScopeType:       ScopeResource,
+		ScopeID:         paymentsDBID,
+		RequestedRole:   RoleViewer,
+		DurationMinutes: 30,
+		Reason:          "Investigate PROD payments latency spike",
+	})
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID.String()+"/access-requests", bytes.NewReader(body))
+	reqCreate = reqCreate.WithContext(WithActor(reqCreate.Context(), charlie))
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating access request, got %d: %s", recCreate.Code, recCreate.Body.String())
+	}
+
+	var createdEnv httputil.Envelope[*AccessRequest]
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &createdEnv)
+
+	// 3. Charlie trying to self-approve fails (forbidden/separation of duties).
+	if _, err := svc.ReviewTemporaryAccess(ctx, Actor{UserID: charlieID, OrganizationID: orgID, IsSuperAdmin: true}, projectID, createdEnv.Data.ID, "APPROVED", "self"); !apperror.HasCode(err, apperror.CodeSeparationOfDuties) {
+		t.Fatalf("expected SEPARATION_OF_DUTIES on self-approval, got %v", err)
+	}
+
+	// 4. Alice approves via HTTP -> creates expiring RoleBinding -> Charlie immediately has PROD access.
+	reviewBody, _ := json.Marshal(ReviewAccessCmd{Decision: "APPROVED", Comment: "Approved for incident triage"})
+	reqReview := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID.String()+"/access-requests/"+createdEnv.Data.ID.String()+"/review", bytes.NewReader(reviewBody))
+	reqReview = reqReview.WithContext(WithActor(reqReview.Context(), alice))
+	recReview := httptest.NewRecorder()
+	mux.ServeHTTP(recReview, reqReview)
+	if recReview.Code != http.StatusOK {
+		t.Fatalf("expected 200 reviewing access request, got %d: %s", recReview.Code, recReview.Body.String())
+	}
+
+	allowedDuring, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope)
+	if !allowedDuring {
+		t.Fatal("expected Charlie to gain immediate PROD access after approval")
+	}
+
+	// 5. Revoke via HTTP immediately removes RoleBinding and restores 403 block.
+	revokeBody, _ := json.Marshal(RevokeAccessCmd{Reason: "Incident resolved early"})
+	reqRevoke := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID.String()+"/access-requests/"+createdEnv.Data.ID.String()+"/revoke", bytes.NewReader(revokeBody))
+	reqRevoke = reqRevoke.WithContext(WithActor(reqRevoke.Context(), alice))
+	recRevoke := httptest.NewRecorder()
+	mux.ServeHTTP(recRevoke, reqRevoke)
+	if recRevoke.Code != http.StatusOK {
+		t.Fatalf("expected 200 revoking access request, got %d: %s", recRevoke.Code, recRevoke.Body.String())
+	}
+
+	allowedAfterRevoke, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope)
+	if allowedAfterRevoke {
+		t.Fatal("expected Charlie's PROD access to be revoked immediately")
+	}
+}
+
+func TestTemporaryAccessLeaseLifecycleAndExpiryPostgresIntegration(t *testing.T) {
+	pool, txManager, orgID, projectID, prodEnvID, adminUserID := setupAccessIntegrationDB(t)
+	ctx := context.Background()
+
+	// Seed Charlie (developer with no PROD access) and payments-db resource.
+	charlieID := uuid.Must(uuid.NewV7())
+	if _, err := pool.Exec(ctx,
+		"INSERT INTO users (id, organization_id, email, full_name, password_hash) VALUES ($1, $2, $3, $4, $5)",
+		charlieID, orgID, "charlie-"+charlieID.String()+"@example.com", "Charlie Dev", "hash",
+	); err != nil {
+		t.Fatalf("insert charlie: %v", err)
+	}
+	teamID := uuid.Must(uuid.NewV7())
+	if _, err := pool.Exec(ctx,
+		"INSERT INTO teams (id, organization_id, slug, name) VALUES ($1, $2, $3, $4)",
+		teamID, orgID, "team-"+teamID.String(), "Payments Team",
+	); err != nil {
+		t.Fatalf("insert team: %v", err)
+	}
+	paymentsDBID := uuid.Must(uuid.NewV7())
+	if _, err := pool.Exec(ctx,
+		"INSERT INTO resources (id, organization_id, project_id, environment_id, owner_team_id, slug, name, resource_type) VALUES ($1, $2, $3, $4, $5, 'payments-db', 'Payments DB', 'POSTGRES')",
+		paymentsDBID, orgID, projectID, prodEnvID, teamID,
+	); err != nil {
+		t.Fatalf("insert resource: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM access_requests WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM role_bindings WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM resources WHERE id = $1", paymentsDBID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM teams WHERE id = $1", teamID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", charlieID)
+	})
+
+	auditRepo := audit.NewPostgresRepository(txManager)
+	auditSvc := audit.NewService(auditRepo, txManager)
+	accessRepo := NewPostgresRepository(txManager)
+	reqRepo := NewPostgresAccessRequestRepository(txManager)
+	outbox := NewPostgresOutboxEnqueuer(txManager)
+	authorizer := NewAuthorizer(accessRepo)
+	svc := NewServiceWithTemporaryAccess(accessRepo, reqRepo, authorizer, auditSvc, outbox, txManager)
+
+	alice := Actor{UserID: adminUserID, OrganizationID: orgID, IsSuperAdmin: true}
+	charlie := Actor{UserID: charlieID, OrganizationID: orgID}
+	prodResScope := NewResourceScope(orgID, projectID, prodEnvID, paymentsDBID)
+
+	// 1. Charlie requests temporary access -> Alice approves -> Charlie has PROD access -> Alice revokes.
+	req1, err := svc.RequestTemporaryAccess(ctx, charlie, projectID, RequestAccessCmd{
+		EnvironmentID:   prodEnvID,
+		ScopeType:       ScopeResource,
+		ScopeID:         paymentsDBID,
+		RequestedRole:   RoleViewer,
+		DurationMinutes: 15,
+		Reason:          "Inspect PROD database query plan",
+	})
+	if err != nil {
+		t.Fatalf("request temp access 1: %v", err)
+	}
+	active1, err := svc.ReviewTemporaryAccess(ctx, alice, projectID, req1.ID, "APPROVED", "Approved 15m")
+	if err != nil || active1.Status != AccessRequestActive || active1.RoleBindingID == nil {
+		t.Fatalf("approve temp access 1: status=%v err=%v", active1, err)
+	}
+	if ok, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope); !ok {
+		t.Fatal("expected Charlie to have PROD catalog.read while lease is active")
+	}
+	revoked, err := svc.RevokeTemporaryAccess(ctx, alice, projectID, req1.ID, "Done investigating")
+	if err != nil || revoked.Status != AccessRequestRevoked {
+		t.Fatalf("revoke temp access 1: %+v err=%v", revoked, err)
+	}
+	if ok, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope); ok {
+		t.Fatal("expected Charlie to lose PROD access after early revocation")
+	}
+
+	// 2. Second lease expires via ExpireOverdueLeases (simulating ExpiryWorker sweep).
+	req2, err := svc.RequestTemporaryAccess(ctx, charlie, projectID, RequestAccessCmd{
+		EnvironmentID:   prodEnvID,
+		ScopeType:       ScopeResource,
+		ScopeID:         paymentsDBID,
+		RequestedRole:   RoleViewer,
+		DurationMinutes: 15,
+		Reason:          "Verify replication lag in PROD",
+	})
+	if err != nil {
+		t.Fatalf("request temp access 2: %v", err)
+	}
+	active2, err := svc.ReviewTemporaryAccess(ctx, alice, projectID, req2.ID, "APPROVED", "Approved")
+	if err != nil {
+		t.Fatalf("approve temp access 2: %v", err)
+	}
+
+	expiredCount, err := svc.ExpireOverdueLeases(ctx, active2.ExpiresAt.Add(time.Second))
+	if err != nil || expiredCount != 1 {
+		t.Fatalf("expected 1 expired lease, got count=%d err=%v", expiredCount, err)
+	}
+	afterExp, err := reqRepo.GetRequestByID(ctx, orgID, projectID, req2.ID)
+	if err != nil || afterExp.Status != AccessRequestExpired || afterExp.RoleBindingID != nil {
+		t.Fatalf("expected EXPIRED with nil role_binding_id, got %+v err=%v", afterExp, err)
+	}
+	if ok, _ := authorizer.Can(ctx, charlie, VerbCatalogRead, prodResScope); ok {
+		t.Fatal("expected Charlie to lose PROD access after lease expiration")
+	}
+
+	// Verify audit chain (6 entries: requested, granted, revoked, requested, granted, expired) and outbox events.
+	verifyRes, err := auditSvc.VerifyHashChain(ctx, orgID)
+	if err != nil || !verifyRes.Valid || verifyRes.TotalCount != 6 {
+		t.Fatalf("expected 6 valid audit entries, got %+v err=%v", verifyRes, err)
+	}
+	var outboxCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM outbox_events WHERE organization_id = $1`, orgID).Scan(&outboxCount); err != nil {
+		t.Fatalf("count outbox events: %v", err)
+	}
+	if outboxCount != 6 {
+		t.Fatalf("expected 6 outbox events, got %d", outboxCount)
+	}
 }
