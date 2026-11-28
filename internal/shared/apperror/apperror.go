@@ -80,6 +80,14 @@ func Forbidden(detail string) *Error {
 	}
 }
 
+func SeparationOfDuties(detail string) *Error {
+	return &Error{
+		Code:   CodeSeparationOfDuties,
+		Title:  "Separation of duties violation",
+		Detail: detail,
+	}
+}
+
 func Internal(cause error) *Error {
 	return &Error{
 		Code:   CodeInternal,

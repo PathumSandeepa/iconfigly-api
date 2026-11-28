@@ -70,6 +70,18 @@ func (m *memoryResourceRepo) List(
 	return list, nil
 }
 
+func (m *memoryResourceRepo) UpdateMetadata(ctx context.Context, orgID, projectID, resourceID uuid.UUID, meta map[string]any) (*Resource, error) {
+	r, ok := m.resources[resourceID]
+	if !ok || r.OrganizationID != orgID || r.ProjectID != projectID {
+		return nil, apperror.NotFound("resource")
+	}
+	r.ConnectionMetadata = meta
+	r.Version++
+	r.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	cp := *r
+	return &cp, nil
+}
+
 func (m *memoryResourceRepo) IncrementVersion(ctx context.Context, orgID, projectID, resourceID uuid.UUID) error {
 	r, ok := m.resources[resourceID]
 	if !ok || r.OrganizationID != orgID || r.ProjectID != projectID {

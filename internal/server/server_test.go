@@ -222,6 +222,22 @@ func TestSecretRefRoutesAreRegistered(t *testing.T) {
 	}
 }
 
+func TestChangeRoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	recList := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/change-requests", nil))
+	if recList.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on change-requests list, got %d", recList.Code)
+	}
+
+	recPreview := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recPreview, httptest.NewRequest(http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/change-requests/preview-impact", nil))
+	if recPreview.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on preview-impact, got %d", recPreview.Code)
+	}
+}
+
 func TestUnknownRouteReturns404(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := httptest.NewRecorder()

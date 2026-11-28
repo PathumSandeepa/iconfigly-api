@@ -7,14 +7,17 @@ import (
 	"time"
 
 	"github.com/PathumSandeepa/iconfigly-api/internal/access"
+	"github.com/PathumSandeepa/iconfigly-api/internal/approval"
 	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/auth"
 	"github.com/PathumSandeepa/iconfigly-api/internal/binding"
+	"github.com/PathumSandeepa/iconfigly-api/internal/change"
 	"github.com/PathumSandeepa/iconfigly-api/internal/config"
 	"github.com/PathumSandeepa/iconfigly-api/internal/configitem"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/environment"
 	"github.com/PathumSandeepa/iconfigly-api/internal/health"
+	"github.com/PathumSandeepa/iconfigly-api/internal/impact"
 	"github.com/PathumSandeepa/iconfigly-api/internal/organization"
 	"github.com/PathumSandeepa/iconfigly-api/internal/project"
 	"github.com/PathumSandeepa/iconfigly-api/internal/resource"
@@ -138,6 +141,31 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	secretRefSvc := secretref.NewService(secretRefRepo, envRepo, resRepo, svcRepo, secretProvider, authorizer, auditSvc, txManager)
 	secretRefHandler := secretref.NewHandler(secretRefSvc)
 	secretRefHandler.RegisterRoutes(mux)
+
+	impactRepo := impact.NewPostgresRepository(txManager)
+	impactAnalyzer := impact.NewAnalyzer(impactRepo, svcRepo, resRepo, secretRefRepo, envRepo, teamRepo)
+
+	approvalRepo := approval.NewPostgresRepository(txManager)
+	approvalSvc := approval.NewService(approvalRepo)
+
+	changeRepo := change.NewPostgresRepository(txManager)
+	outboxEnqueuer := change.NewPostgresOutboxEnqueuer(txManager)
+	changeSvc := change.NewService(
+		changeRepo,
+		approvalSvc,
+		impactAnalyzer,
+		configSvc,
+		configRepo,
+		resSvc,
+		secretRefSvc,
+		envRepo,
+		authorizer,
+		auditSvc,
+		outboxEnqueuer,
+		txManager,
+	)
+	changeHandler := change.NewHandler(changeSvc)
+	changeHandler.RegisterRoutes(mux)
 
 	handler := httputil.Chain(
 		mux,

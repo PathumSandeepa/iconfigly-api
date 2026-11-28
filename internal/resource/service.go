@@ -134,3 +134,47 @@ func (s *Service) GetResource(ctx context.Context, actor access.Actor, projectID
 
 	return s.repo.GetByID(ctx, actor.OrganizationID, projectID, resourceID)
 }
+
+// ApplyMetadataChange merges patch into a resource's connection metadata (or replaces it when replace is true),
+// validates against secret leakage, increments resources.version, and returns the updated resource and prior metadata.
+func (s *Service) ApplyMetadataChange(
+	ctx context.Context,
+	orgID, projectID, resourceID uuid.UUID,
+	patch map[string]any,
+	replace bool,
+) (*Resource, map[string]any, error) {
+	if err := ValidateConnectionMetadata(patch); err != nil {
+		return nil, nil, err
+	}
+
+	existing, err := s.repo.GetByID(ctx, orgID, projectID, resourceID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	previous := make(map[string]any, len(existing.ConnectionMetadata))
+	for k, v := range existing.ConnectionMetadata {
+		previous[k] = v
+	}
+
+	next := make(map[string]any)
+	if !replace {
+		for k, v := range existing.ConnectionMetadata {
+			next[k] = v
+		}
+	}
+	for k, v := range patch {
+		next[k] = v
+	}
+
+	if err := ValidateConnectionMetadata(next); err != nil {
+		return nil, nil, err
+	}
+
+	updated, err := s.repo.UpdateMetadata(ctx, orgID, projectID, resourceID, next)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return updated, previous, nil
+}
