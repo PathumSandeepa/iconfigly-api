@@ -18,12 +18,14 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/environment"
 	"github.com/PathumSandeepa/iconfigly-api/internal/health"
 	"github.com/PathumSandeepa/iconfigly-api/internal/impact"
+	"github.com/PathumSandeepa/iconfigly-api/internal/notification"
 	"github.com/PathumSandeepa/iconfigly-api/internal/organization"
 	"github.com/PathumSandeepa/iconfigly-api/internal/project"
 	"github.com/PathumSandeepa/iconfigly-api/internal/resource"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretref"
 	"github.com/PathumSandeepa/iconfigly-api/internal/service"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
 	"github.com/PathumSandeepa/iconfigly-api/internal/user"
@@ -168,6 +170,33 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	)
 	changeHandler := change.NewHandler(changeSvc)
 	changeHandler.RegisterRoutes(mux)
+
+	var envelopeCipher *crypto.EnvelopeCipher
+	if cfg.MasterKeyHex != "" {
+		if c, err := crypto.NewEnvelopeCipher(cfg.MasterKeyHex); err != nil {
+			if logger != nil {
+				logger.Warn("invalid master key hex; envelope encryption disabled", slog.String("error", err.Error()))
+			}
+		} else {
+			envelopeCipher = c
+		}
+	}
+
+	notifRepo := notification.NewPostgresRepository(txManager)
+	notifSvc := notification.NewService(
+		notifRepo,
+		txManager,
+		authorizer,
+		teamRepo,
+		userRepo,
+		auditSvc,
+		envelopeCipher,
+		notification.NewSMTPSender(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPFrom),
+		notification.NewHTTPWebhookDispatcher(notification.DefaultWebhookTimeout),
+		logger,
+	)
+	notifHandler := notification.NewHandler(notifSvc)
+	notifHandler.RegisterRoutes(mux)
 
 	handler := httputil.Chain(
 		mux,
