@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,10 +20,15 @@ import (
 
 type memoryServiceRepo struct {
 	services map[uuid.UUID]*Service
+	metrics  ContextMetrics
 }
 
 func newMemoryServiceRepo() *memoryServiceRepo {
 	return &memoryServiceRepo{services: make(map[uuid.UUID]*Service)}
+}
+
+func (m *memoryServiceRepo) GetContextMetrics(ctx context.Context, orgID, projectID, serviceID, envID uuid.UUID) (ContextMetrics, error) {
+	return m.metrics, nil
 }
 
 func (m *memoryServiceRepo) Create(ctx context.Context, s *Service) error {
@@ -261,6 +267,11 @@ func TestServiceServiceGetEnvironmentContext(t *testing.T) {
 	serviceSlug, _ := valueobject.NewSlug("payment-service")
 	paymentSvc, _ := NewServiceEntity(orgID, projID, ownerTeam.ID, serviceSlug, "Payment Service", "Desc", "", "")
 	svcRepo.services[paymentSvc.ID] = paymentSvc
+	svcRepo.metrics = ContextMetrics{
+		ActiveConfigVersion: 4,
+		SecretRefCount:      2,
+		PendingChangesCount: 1,
+	}
 
 	bindingRepo.boundResources = []*binding.BoundResourceView{
 		{
@@ -313,5 +324,89 @@ func TestServiceServiceGetEnvironmentContext(t *testing.T) {
 	}
 	if contextView.CallerEffectiveRole != "ORG_ADMIN" {
 		t.Fatalf("expected effective role ORG_ADMIN, got %s", contextView.CallerEffectiveRole)
+	}
+	if contextView.ActiveConfigVersion != 4 || contextView.SecretRefCount != 2 || contextView.PendingChangesCount != 1 {
+		t.Fatalf("unexpected enriched context metrics: %+v", contextView)
+	}
+}
+
+func TestPostgresServiceRepo_GetContextMetricsIntegration(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("DATABASE_URL not set; skipping PostgreSQL service context metrics test")
+	}
+	pool, err := database.NewPostgres(dsn)
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	orgID := uuid.Must(uuid.NewV7())
+	userID := uuid.Must(uuid.NewV7())
+	teamID := uuid.Must(uuid.NewV7())
+	projID := uuid.Must(uuid.NewV7())
+	envID := uuid.Must(uuid.NewV7())
+	svcID := uuid.Must(uuid.NewV7())
+	resID := uuid.Must(uuid.NewV7())
+	secretID := uuid.Must(uuid.NewV7())
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organizations WHERE id = $1`, orgID)
+	})
+
+	if _, err := pool.Exec(ctx, `INSERT INTO organizations (id, slug, name) VALUES ($1, $2, 'Metrics Org')`, orgID, "org-"+orgID.String()); err != nil {
+		t.Fatalf("seed org: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, organization_id, email, full_name, password_hash, is_super_admin) VALUES ($1, $2, $3, 'Dev', 'hash', true)`, userID, orgID, "dev-"+userID.String()+"@example.com"); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO teams (id, organization_id, slug, name, description) VALUES ($1, $2, $3, 'Payments', '')`, teamID, orgID, "team-"+teamID.String()); err != nil {
+		t.Fatalf("seed team: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO projects (id, organization_id, slug, name, description) VALUES ($1, $2, $3, 'Core', '')`, projID, orgID, "proj-"+projID.String()); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO environments (id, organization_id, project_id, slug, name, tier_order, is_production, required_approvals) VALUES ($1, $2, $3, 'uat', 'UAT', 2, false, 1)`, envID, orgID, projID); err != nil {
+		t.Fatalf("seed env: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO services (id, organization_id, project_id, owner_team_id, slug, name, description) VALUES ($1, $2, $3, $4, 'payment-svc', 'Payment Svc', '')`, svcID, orgID, projID, teamID); err != nil {
+		t.Fatalf("seed service: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO resources (id, organization_id, project_id, environment_id, owner_team_id, slug, name, resource_type) VALUES ($1, $2, $3, $4, $5, 'payments-db', 'Payments DB', 'POSTGRES')`, resID, orgID, projID, envID, teamID); err != nil {
+		t.Fatalf("seed resource: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO service_resource_bindings (id, organization_id, project_id, environment_id, service_id, resource_id, access_mode) VALUES ($1, $2, $3, $4, $5, $6, 'READ_WRITE')`, uuid.Must(uuid.NewV7()), orgID, projID, envID, svcID, resID); err != nil {
+		t.Fatalf("seed binding: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO config_items (id, organization_id, project_id, environment_id, service_id, config_key, value_type, current_version_number) VALUES ($1, $2, $3, $4, $5, 'LOG_LEVEL', 'STRING', 5)`, uuid.Must(uuid.NewV7()), orgID, projID, envID, svcID); err != nil {
+		t.Fatalf("seed config_item: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO secret_refs (id, organization_id, project_id, environment_id, resource_id, ref_key, provider_type, secret_uri, version_hint) VALUES ($1, $2, $3, $4, $5, 'DB_PASSWORD', 'MOCK', 'openbao://secret/uat/payments-db#password', 2)`, secretID, orgID, projID, envID, resID); err != nil {
+		t.Fatalf("seed bound secret_ref: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO secret_refs (id, organization_id, project_id, environment_id, service_id, ref_key, provider_type, secret_uri, version_hint) VALUES ($1, $2, $3, $4, $5, 'API_TOKEN', 'MOCK', 'openbao://secret/uat/payment-svc#token', 1)`, uuid.Must(uuid.NewV7()), orgID, projID, envID, svcID); err != nil {
+		t.Fatalf("seed service secret_ref: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO change_requests (id, organization_id, project_id, environment_id, target_type, target_id, title, reason, status, proposed_changes, requested_by, idempotency_key) VALUES ($1, $2, $3, $4, 'SECRET_ROTATION', $5, 'Rotate DB secret', 'Quarterly rotation', 'PENDING_APPROVAL', '{}'::jsonb, $6, $7)`, uuid.Must(uuid.NewV7()), orgID, projID, envID, secretID, userID, "idem-"+uuid.NewString()); err != nil {
+		t.Fatalf("seed pending secret rotation CR: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO change_requests (id, organization_id, project_id, environment_id, target_type, target_id, title, reason, status, proposed_changes, requested_by, idempotency_key) VALUES ($1, $2, $3, $4, 'SERVICE_CONFIG', $5, 'Old applied CR', 'Applied earlier', 'APPLIED', '{}'::jsonb, $6, $7)`, uuid.Must(uuid.NewV7()), orgID, projID, envID, svcID, userID, "idem-"+uuid.NewString()); err != nil {
+		t.Fatalf("seed applied CR: %v", err)
+	}
+
+	repo := NewPostgresRepository(database.NewTxManager(pool))
+	metrics, err := repo.GetContextMetrics(ctx, orgID, projID, svcID, envID)
+	if err != nil {
+		t.Fatalf("GetContextMetrics: %v", err)
+	}
+	if metrics.ActiveConfigVersion != 5 {
+		t.Fatalf("expected ActiveConfigVersion 5, got %d", metrics.ActiveConfigVersion)
+	}
+	if metrics.SecretRefCount != 2 {
+		t.Fatalf("expected SecretRefCount 2 (1 direct + 1 bound resource), got %d", metrics.SecretRefCount)
+	}
+	if metrics.PendingChangesCount != 1 {
+		t.Fatalf("expected PendingChangesCount 1, got %d", metrics.PendingChangesCount)
 	}
 }

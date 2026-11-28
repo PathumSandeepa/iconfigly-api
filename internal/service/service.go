@@ -270,6 +270,11 @@ func (s *ServiceService) GetServiceEnvironmentContext(
 		}
 	}
 
+	metrics, err := s.repo.GetContextMetrics(ctx, actor.OrganizationID, projectID, svc.ID, env.ID)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ServiceContextView{
 		Service:                svc,
 		OwnerTeam:              teamSummary,
@@ -279,5 +284,8 @@ func (s *ServiceService) GetServiceEnvironmentContext(
 		DownstreamDependencies: downstreamItems,
 		CallerEffectiveRole:    string(role),
 		LatestAuditEntry:       latestAudit,
+		ActiveConfigVersion:    metrics.ActiveConfigVersion,
+		SecretRefCount:         metrics.SecretRefCount,
+		PendingChangesCount:    metrics.PendingChangesCount,
 	}, nil
 }

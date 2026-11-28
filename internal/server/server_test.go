@@ -276,3 +276,36 @@ func TestUnknownRouteReturns404(t *testing.T) {
 		t.Fatalf("expected 404, got %d", rec.Code)
 	}
 }
+
+func TestNewRuntimeAndWorkersInitializeCleanly(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://user:pass@127.0.0.1:1/db?sslmode=disable")
+	if err != nil {
+		t.Fatalf("create lazy pool: %v", err)
+	}
+	defer pool.Close()
+
+	cfg := config.Config{
+		Port:         "8080",
+		MasterKeyHex: strings.Repeat("a", 64),
+	}
+
+	rt, err := NewRuntime(cfg, pool, slog.Default())
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	if rt.HTTPServer == nil || rt.OutboxWorker == nil || rt.ExpiryWorker == nil {
+		t.Fatalf("expected HTTPServer, OutboxWorker, and ExpiryWorker to be initialized")
+	}
+
+	outboxW, expiryW, err := NewWorkers(cfg, pool, slog.Default())
+	if err != nil {
+		t.Fatalf("NewWorkers failed: %v", err)
+	}
+	if outboxW == nil || expiryW == nil {
+		t.Fatal("expected non-nil workers from NewWorkers")
+	}
+
+	if _, _, err := NewWorkers(config.Config{MasterKeyHex: "bad-hex"}, pool, slog.Default()); err == nil {
+		t.Fatal("expected error for invalid MasterKeyHex in strict mode")
+	}
+}

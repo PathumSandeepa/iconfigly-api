@@ -110,6 +110,12 @@ type LatestAuditSummary struct {
 	Timestamp   time.Time  `json:"timestamp"`
 }
 
+type ContextMetrics struct {
+	ActiveConfigVersion int `json:"active_config_version"`
+	SecretRefCount      int `json:"secret_ref_count"`
+	PendingChangesCount int `json:"pending_changes_count"`
+}
+
 type ServiceContextView struct {
 	Service                *Service            `json:"service"`
 	OwnerTeam              OwnerTeamSummary    `json:"owner_team"`
@@ -119,4 +125,7 @@ type ServiceContextView struct {
 	DownstreamDependencies []DependencyItem   `json:"downstream_dependencies"`
 	CallerEffectiveRole    string              `json:"caller_effective_role"`
 	LatestAuditEntry       *LatestAuditSummary `json:"latest_audit_entry,omitempty"`
+	ActiveConfigVersion    int                 `json:"active_config_version"`
+	SecretRefCount         int                 `json:"secret_ref_count"`
+	PendingChangesCount    int                 `json:"pending_changes_count"`
 }
