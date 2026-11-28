@@ -184,6 +184,28 @@ func TestServiceResourceAndBindingRoutesAreRegistered(t *testing.T) {
 	}
 }
 
+func TestConfigRoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	recList := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/configs?service_id=0192e226-9f44-7f1b-a951-8728d48bb789&env_id=0192e226-9f44-7f1b-a951-8728d48bb789", nil))
+	if recList.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on configs list, got %d", recList.Code)
+	}
+
+	recVersions := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recVersions, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/configs/0192e226-9f44-7f1b-a951-8728d48bb789/versions", nil))
+	if recVersions.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on config versions, got %d", recVersions.Code)
+	}
+
+	recCompare := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recCompare, httptest.NewRequest(http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/configs/compare", nil))
+	if recCompare.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on configs compare, got %d", recCompare.Code)
+	}
+}
+
 func TestUnknownRouteReturns404(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := httptest.NewRecorder()

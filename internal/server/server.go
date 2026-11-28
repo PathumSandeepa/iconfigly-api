@@ -11,6 +11,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/auth"
 	"github.com/PathumSandeepa/iconfigly-api/internal/binding"
 	"github.com/PathumSandeepa/iconfigly-api/internal/config"
+	"github.com/PathumSandeepa/iconfigly-api/internal/configitem"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/environment"
 	"github.com/PathumSandeepa/iconfigly-api/internal/health"
@@ -124,6 +125,11 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server 
 	svcSvc := service.NewService(svcRepo, teamRepo, envRepo, bindingRepo, auditRepo, authorizer, auditSvc, txManager)
 	svcHandler := service.NewHandler(svcSvc)
 	svcHandler.RegisterRoutes(mux)
+
+	configRepo := configitem.NewPostgresRepository(txManager)
+	configSvc := configitem.NewService(configRepo, svcRepo, envRepo, authorizer, auditSvc, txManager)
+	configHandler := configitem.NewHandler(configSvc)
+	configHandler.RegisterRoutes(mux)
 
 	handler := httputil.Chain(
 		mux,

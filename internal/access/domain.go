@@ -22,6 +22,8 @@ const (
 	VerbOrgManage    PermissionVerb = "org.manage"
 	VerbCatalogRead  PermissionVerb = "catalog.read"
 	VerbCatalogWrite PermissionVerb = "catalog.write"
+	VerbConfigRead   PermissionVerb = "config.read"
+	VerbConfigWrite  PermissionVerb = "config.write"
 	VerbAccessRead   PermissionVerb = "access.read"
 	VerbAccessManage PermissionVerb = "access.manage"
 	VerbAuditRead    PermissionVerb = "audit.read"
@@ -194,7 +196,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleEnvAdmin:
 		switch verb {
-		case VerbCatalogRead, VerbCatalogWrite, VerbAccessRead, VerbAuditRead:
+		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbAccessRead, VerbAuditRead:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeEnvironment || targetScopeType == ScopeResource
@@ -204,7 +206,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleServiceLead:
 		switch verb {
-		case VerbCatalogRead, VerbCatalogWrite, VerbAccessRead, VerbAuditRead:
+		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbAccessRead, VerbAuditRead:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeService
@@ -214,7 +216,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleDeveloper:
 		switch verb {
-		case VerbCatalogRead, VerbAccessRead:
+		case VerbCatalogRead, VerbConfigRead, VerbAccessRead:
 			return true
 		default:
 			return false
@@ -222,7 +224,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleViewer:
 		switch verb {
-		case VerbCatalogRead, VerbAccessRead, VerbAuditRead:
+		case VerbCatalogRead, VerbConfigRead, VerbAccessRead, VerbAuditRead:
 			return true
 		default:
 			return false
