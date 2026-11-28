@@ -628,6 +628,36 @@ func TestAuthorizerTableDrivenMatrix(t *testing.T) {
 			targetScope: paymentsDBScope,
 			wantAllowed: false,
 		},
+		{
+			name:  "DEVELOPER allowed change.request on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbChangeRequest,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "DEVELOPER denied change.approve on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbChangeApprove,
+			targetScope: paymentServiceScope,
+			wantAllowed: false,
+		},
+		{
+			name:  "SERVICE_LEAD allowed change.approve and change.apply on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleServiceLead, ScopeType: ScopeService, ScopeID: paymentServiceID},
+			},
+			verb:        VerbChangeApprove,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
 	}
 
 	for _, tt := range tests {

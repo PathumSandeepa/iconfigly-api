@@ -156,6 +156,32 @@ func (r *postgresRepository) List(
 	return resources, nil
 }
 
+func (r *postgresRepository) UpdateMetadata(
+	ctx context.Context,
+	orgID, projectID, resourceID uuid.UUID,
+	meta map[string]any,
+) (*Resource, error) {
+	conn := r.txManager.Conn(ctx)
+
+	if meta == nil {
+		meta = make(map[string]any)
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal connection metadata: %w", err)
+	}
+
+	query := `
+		UPDATE resources
+		SET connection_metadata = $4, version = version + 1, updated_at = $5
+		WHERE organization_id = $1 AND project_id = $2 AND id = $3
+		RETURNING id, organization_id, project_id, environment_id, owner_team_id,
+		          slug, name, resource_type, connection_metadata, version,
+		          created_at, updated_at
+	`
+	return scanResource(conn.QueryRow(ctx, query, orgID, projectID, resourceID, metaBytes, time.Now().UTC().Truncate(time.Microsecond)))
+}
+
 func (r *postgresRepository) IncrementVersion(ctx context.Context, orgID, projectID, resourceID uuid.UUID) error {
 	conn := r.txManager.Conn(ctx)
 
