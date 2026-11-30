@@ -595,3 +595,333 @@ func TestSecretRefPostgresIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestNewSecretRefWithEngineValidation(t *testing.T) {
+	orgID := uuid.Must(uuid.NewV7())
+	projID := uuid.Must(uuid.NewV7())
+	envID := uuid.Must(uuid.NewV7())
+	resID := uuid.Must(uuid.NewV7())
+	userID := uuid.Must(uuid.NewV7())
+
+	dynURI, err := NewSecretURI("openbao://database/creds/payments-db-readonly")
+	if err != nil {
+		t.Fatalf("valid dynamic URI failed: %v", err)
+	}
+	dynRef, err := NewSecretRefWithEngine(orgID, projID, envID, &resID, nil, "DB_RO", ProviderOpenBao, EngineDatabaseDynamic, "", 1800, dynURI, nil, &userID)
+	if err != nil {
+		t.Fatalf("NewSecretRefWithEngine dynamic failed: %v", err)
+	}
+	if dynRef.EngineType != EngineDatabaseDynamic || dynRef.DynamicRoleName != "payments-db-readonly" || dynRef.MaxLeaseTTLSeconds != 1800 {
+		t.Fatalf("unexpected dynamic SecretRef: %+v", dynRef)
+	}
+
+	kvURI, _ := NewSecretURI("openbao://secret/uat/payments-db#password")
+	if _, err := NewSecretRefWithEngine(orgID, projID, envID, &resID, nil, "BAD_MISMATCH", ProviderOpenBao, EngineDatabaseDynamic, "role", 3600, kvURI, nil, &userID); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected mismatch error for KV URI with DATABASE_DYNAMIC, got %v", err)
+	}
+
+	if _, err := NewSecretRefWithEngine(orgID, projID, envID, &resID, nil, "LOW_TTL", ProviderOpenBao, EngineKVV2, "", 299, kvURI, nil, &userID); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected validation error for ttl < 300, got %v", err)
+	}
+
+	if _, err := NewSecretRefWithEngine(orgID, projID, envID, &resID, nil, "HIGH_TTL", ProviderOpenBao, EngineKVV2, "", 86401, kvURI, nil, &userID); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected validation error for ttl > 86400, got %v", err)
+	}
+}
+
+func TestSecretRefProviderRegistryRoutingAndVerifyHandler(t *testing.T) {
+	const baoSecret = "bao-live-secret-9988"
+	baoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secret/data/uat/payments-db":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"data": map[string]any{"password": baoSecret},
+					"metadata": map[string]any{
+						"version": 3,
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secret/data/uat/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/health":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer baoSrv.Close()
+
+	baoProv, err := secretprovider.NewOpenBaoProvider(baoSrv.URL, "dev-tok", 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenBaoProvider: %v", err)
+	}
+	registry := secretprovider.NewRegistry(secretprovider.ProviderTypeOpenBao, baoProv, secretprovider.NewMockProvider())
+
+	h := newSecretRefTestHarness(t)
+	h.svc.provider = registry
+
+	ctx := context.Background()
+	admin := h.adminActor
+	outsider := access.Actor{UserID: uuid.Must(uuid.NewV7()), OrganizationID: h.orgID, IsSuperAdmin: false}
+	projectID := h.projectID
+	envID := h.devEnvID
+	resRepo := h.resRepo
+	resSlug, _ := valueobject.NewSlug("dev-payments-db")
+	devRes, _ := resource.NewResource(h.orgID, projectID, envID, uuid.Must(uuid.NewV7()), resSlug, "Dev Payments DB", resource.TypePostgres, nil)
+	resRepo.resources[devRes.ID] = devRes
+	resID := devRes.ID
+	srSvc := h.svc
+
+	baoRef, err := srSvc.CreateSecretRef(ctx, admin, projectID, CreateSecretRefCmd{
+		EnvironmentID: envID,
+		ResourceID:    &resID,
+		RefKey:        "BAO_DB_PASS",
+		ProviderType:  ProviderOpenBao,
+		SecretURI:     "openbao://secret/uat/payments-db#password",
+	})
+	if err != nil {
+		t.Fatalf("create OPENBAO ref: %v", err)
+	}
+
+	missingRef, err := srSvc.CreateSecretRef(ctx, admin, projectID, CreateSecretRefCmd{
+		EnvironmentID: envID,
+		ResourceID:    &resID,
+		RefKey:        "BAO_MISSING",
+		ProviderType:  ProviderOpenBao,
+		SecretURI:     "openbao://secret/uat/missing#password",
+	})
+	if err != nil {
+		t.Fatalf("create missing OPENBAO ref: %v", err)
+	}
+
+	dynRef, err := srSvc.CreateSecretRef(ctx, admin, projectID, CreateSecretRefCmd{
+		EnvironmentID:      envID,
+		ResourceID:         &resID,
+		RefKey:             "BAO_DYN_RO",
+		ProviderType:       ProviderOpenBao,
+		EngineType:         EngineDatabaseDynamic,
+		MaxLeaseTTLSeconds: 3600,
+		SecretURI:          "openbao://database/creds/payments-db-readonly",
+	})
+	if err != nil {
+		t.Fatalf("create DATABASE_DYNAMIC ref: %v", err)
+	}
+
+	handler := NewHandler(srSvc)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. Verify existing KV_V2 path returns version 3 without leaking secret value.
+	reqVerify := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID.String()+"/secret-refs/"+baoRef.ID.String()+"/verify", nil)
+	reqVerify = reqVerify.WithContext(access.WithActor(reqVerify.Context(), admin))
+	recVerify := httptest.NewRecorder()
+	mux.ServeHTTP(recVerify, reqVerify)
+	if recVerify.Code != http.StatusOK {
+		t.Fatalf("verify status = %d, want 200; body=%s", recVerify.Code, recVerify.Body.String())
+	}
+	if strings.Contains(recVerify.Body.String(), baoSecret) {
+		t.Fatal("verify endpoint leaked secret value in response body")
+	}
+	var verifyEnv httputil.Envelope[VerifySecretRefResult]
+	if err := json.Unmarshal(recVerify.Body.Bytes(), &verifyEnv); err != nil {
+		t.Fatalf("decode verify response: %v", err)
+	}
+	if !verifyEnv.Data.Exists || verifyEnv.Data.CurrentVersion != 3 || verifyEnv.Data.ProviderType != ProviderOpenBao {
+		t.Fatalf("unexpected verify payload: %+v", verifyEnv.Data)
+	}
+
+	// 2. Verify missing KV_V2 path returns exists=false, current_version=0.
+	missRes, err := srSvc.VerifySecretRef(ctx, admin, projectID, missingRef.ID)
+	if err != nil || missRes.Exists || missRes.CurrentVersion != 0 {
+		t.Fatalf("expected exists=false for missing path, got %+v err=%v", missRes, err)
+	}
+
+	// 3. Verify DATABASE_DYNAMIC pings OpenBao and reports exists=true.
+	dynVerify, err := srSvc.VerifySecretRef(ctx, admin, projectID, dynRef.ID)
+	if err != nil || !dynVerify.Exists || dynVerify.EngineType != EngineDatabaseDynamic {
+		t.Fatalf("expected dynamic verify success, got %+v err=%v", dynVerify, err)
+	}
+
+	// 4. Verify unauthorized actor gets 403 on verify and secret-leases.
+	reqForbidden := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID.String()+"/secret-refs/"+baoRef.ID.String()+"/verify", nil)
+	reqForbidden = reqForbidden.WithContext(access.WithActor(reqForbidden.Context(), outsider))
+	recForbidden := httptest.NewRecorder()
+	mux.ServeHTTP(recForbidden, reqForbidden)
+	if recForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for outsider on verify, got %d", recForbidden.Code)
+	}
+
+	// 5. Verify GET /secret-leases returns 200 and validates status query parameter.
+	reqLeases := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID.String()+"/secret-leases", nil)
+	reqLeases = reqLeases.WithContext(access.WithActor(reqLeases.Context(), admin))
+	recLeases := httptest.NewRecorder()
+	mux.ServeHTTP(recLeases, reqLeases)
+	if recLeases.Code != http.StatusOK {
+		t.Fatalf("expected 200 on secret-leases, got %d", recLeases.Code)
+	}
+
+	reqBadStatus := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID.String()+"/secret-leases?status=BOGUS", nil)
+	reqBadStatus = reqBadStatus.WithContext(access.WithActor(reqBadStatus.Context(), admin))
+	recBadStatus := httptest.NewRecorder()
+	mux.ServeHTTP(recBadStatus, reqBadStatus)
+	if recBadStatus.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for invalid lease status filter, got %d", recBadStatus.Code)
+	}
+
+	// 6. Verify DATABASE_DYNAMIC rejects static ResolveSecretRef and ExecuteRotation.
+	if _, err := srSvc.ResolveSecretRef(ctx, admin, projectID, dynRef.ID); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected validation error resolving dynamic ref statically, got %v", err)
+	}
+	if _, err := srSvc.ExecuteRotation(ctx, admin, projectID, dynRef.ID, nil); !apperror.HasCode(err, apperror.CodeValidationFailed) {
+		t.Fatalf("expected validation error rotating dynamic ref statically, got %v", err)
+	}
+}
+
+func TestSecretRefPhase3PostgresIntegration(t *testing.T) {
+	_, txManager, orgID, userID, projectID, devEnvID, resID, _ := setupSecretRefIntegrationDB(t)
+
+	const initialSecret = "pg-openbao-initial-v1"
+	var rotatedSecret string
+	currentVer := 1
+
+	baoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/secret/data/dev/payments-db":
+			val := initialSecret
+			if currentVer == 2 {
+				val = rotatedSecret
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"data":     map[string]any{"password": val},
+					"metadata": map[string]any{"version": currentVer},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/secret/data/dev/payments-db":
+			var req struct {
+				Data map[string]any `json:"data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			rotatedSecret, _ = req.Data["password"].(string)
+			currentVer = 2
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"version": currentVer},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer baoSrv.Close()
+
+	baoProv, err := secretprovider.NewOpenBaoProvider(baoSrv.URL, "dev-tok", 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenBaoProvider: %v", err)
+	}
+	registry := secretprovider.NewRegistry(secretprovider.ProviderTypeOpenBao, baoProv, secretprovider.NewMockProvider())
+
+	auditRepo := audit.NewPostgresRepository(txManager)
+	auditSvc := audit.NewService(auditRepo, txManager)
+	accessRepo := access.NewPostgresRepository(txManager)
+	authorizer := access.NewAuthorizer(accessRepo)
+	envRepo := environment.NewPostgresRepository(txManager)
+	resRepo := resource.NewPostgresRepository(txManager)
+	svcRepo := service.NewPostgresRepository(txManager)
+	repo := NewPostgresRepository(txManager)
+	leaseRepo := NewPostgresLeaseRepository(txManager)
+
+	srSvc := NewService(repo, envRepo, resRepo, svcRepo, registry, authorizer, auditSvc, txManager).WithLeaseRepository(leaseRepo)
+	ctx := context.Background()
+	admin := access.Actor{UserID: userID, OrganizationID: orgID, IsSuperAdmin: true}
+
+	kvRef, err := srSvc.CreateSecretRef(ctx, admin, projectID, CreateSecretRefCmd{
+		EnvironmentID: devEnvID,
+		ResourceID:    &resID,
+		RefKey:        "OPENBAO_DB_PASS",
+		ProviderType:  ProviderOpenBao,
+		EngineType:    EngineKVV2,
+		SecretURI:     "openbao://secret/dev/payments-db#password",
+	})
+	if err != nil {
+		t.Fatalf("create OPENBAO KV ref: %v", err)
+	}
+
+	rotated, err := srSvc.ExecuteRotation(ctx, admin, projectID, kvRef.ID, nil)
+	if err != nil {
+		t.Fatalf("rotate OPENBAO KV ref: %v", err)
+	}
+	if rotated.VersionHint != 2 || rotatedSecret == "" || rotatedSecret == initialSecret {
+		t.Fatalf("expected version 2 with fresh secret, got version=%d", rotated.VersionHint)
+	}
+
+	resolvedV2, err := srSvc.ResolveSecretRef(ctx, admin, projectID, kvRef.ID)
+	if err != nil || resolvedV2.Value != rotatedSecret || resolvedV2.Version != 2 {
+		t.Fatalf("expected resolved v2 rotated secret, got version=%d err=%v", resolvedV2.Version, err)
+	}
+
+	dynRef, err := srSvc.CreateSecretRef(ctx, admin, projectID, CreateSecretRefCmd{
+		EnvironmentID:      devEnvID,
+		ResourceID:         &resID,
+		RefKey:             "OPENBAO_DYN_RO",
+		ProviderType:       ProviderOpenBao,
+		EngineType:         EngineDatabaseDynamic,
+		DynamicRoleName:    "payments-db-readonly",
+		MaxLeaseTTLSeconds: 3600,
+		SecretURI:          "openbao://database/creds/payments-db-readonly",
+	})
+	if err != nil {
+		t.Fatalf("create DATABASE_DYNAMIC ref: %v", err)
+	}
+
+	// Verify secret_leases persistence & lifecycle transitions.
+	lease := &SecretLease{
+		OrganizationID:    orgID,
+		ProjectID:         projectID,
+		EnvironmentID:     devEnvID,
+		SecretRefID:       dynRef.ID,
+		UserID:            userID,
+		ProviderType:      ProviderOpenBao,
+		OpenBaoLeaseID:    "database/creds/payments-db-readonly/" + uuid.NewString()[:8],
+		EphemeralUsername: "v-token-ro-test",
+		LeaseTTLSeconds:   1800,
+		Status:            LeaseStatusActive,
+		IssuedAt:          time.Now().UTC().Truncate(time.Microsecond),
+		ExpiresAt:         time.Now().UTC().Add(30 * time.Minute).Truncate(time.Microsecond),
+	}
+	if err := leaseRepo.CreateLease(ctx, lease); err != nil {
+		t.Fatalf("create secret lease: %v", err)
+	}
+
+	listed, err := srSvc.ListSecretLeases(ctx, admin, projectID, LeaseListFilter{})
+	if err != nil || len(listed) != 1 || listed[0].OpenBaoLeaseID != lease.OpenBaoLeaseID {
+		t.Fatalf("expected 1 listed lease, got %+v err=%v", listed, err)
+	}
+
+	if err := leaseRepo.MarkLeaseRevocationFailed(ctx, lease.ID, "openbao unreachable"); err != nil {
+		t.Fatalf("mark revocation failed: %v", err)
+	}
+	overdue, err := leaseRepo.ListOverdueOrFailedLeases(ctx, time.Now().UTC())
+	if err != nil || len(overdue) == 0 {
+		t.Fatalf("expected failed lease in retry queue, got %d err=%v", len(overdue), err)
+	}
+	if err := leaseRepo.MarkLeaseRevoked(ctx, lease.ID, LeaseStatusRevoked, time.Now().UTC()); err != nil {
+		t.Fatalf("mark lease revoked: %v", err)
+	}
+
+	activeOnly := LeaseStatusActive
+	afterRevoke, err := srSvc.ListSecretLeases(ctx, admin, projectID, LeaseListFilter{Status: &activeOnly})
+	if err != nil || len(afterRevoke) != 0 {
+		t.Fatalf("expected 0 active leases after revoke, got %d err=%v", len(afterRevoke), err)
+	}
+
+	entries, err := auditRepo.ListAllByOrg(ctx, orgID)
+	if err != nil {
+		t.Fatalf("list audit logs: %v", err)
+	}
+	for _, e := range entries {
+		raw, _ := json.Marshal(e.Metadata)
+		if strings.Contains(string(raw), initialSecret) || strings.Contains(string(raw), rotatedSecret) {
+			t.Fatalf("audit entry %s leaked secret value", e.Action)
+		}
+	}
+}
