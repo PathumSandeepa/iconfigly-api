@@ -39,6 +39,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests", h.HandleRequestAccess)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/review", h.HandleReviewAccess)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/revoke", h.HandleRevokeAccess)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/credentials", h.HandleIssueDynamicCredentials)
 }
 
 func (h *Handler) ListBindings(w http.ResponseWriter, r *http.Request) {
@@ -389,6 +390,28 @@ func (h *Handler) HandleRevokeAccess(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*AccessRequest]{Data: req})
+}
+
+func (h *Handler) HandleIssueDynamicCredentials(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, reqID, err := parseProjectAndAccessRequestID(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	creds, err := h.svc.IssueDynamicCredentialsForAccess(r.Context(), actor, projectID, reqID)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*EphemeralCredentialsDTO]{Data: creds})
 }
 
 func parseProjectAndAccessRequestID(r *http.Request) (uuid.UUID, uuid.UUID, error) {

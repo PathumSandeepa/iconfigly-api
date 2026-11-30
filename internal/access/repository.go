@@ -44,3 +44,13 @@ type OutboxEventInput struct {
 type OutboxEnqueuer interface {
 	Enqueue(ctx context.Context, event OutboxEventInput) error
 }
+
+// DynamicLeaseStore persists and queries dynamic OpenBao credential leases for access governance.
+type DynamicLeaseStore interface {
+	FindDynamicSecretRefsForResource(ctx context.Context, orgID, projectID, envID, resourceID uuid.UUID) ([]DynamicSecretRefInfo, error)
+	CreateSecretLease(ctx context.Context, lease *SecretLeaseRecord) error
+	ListActiveLeasesByAccessRequest(ctx context.Context, orgID, accessRequestID uuid.UUID) ([]*SecretLeaseRecord, error)
+	ListLeasesNeedingRevocation(ctx context.Context, now time.Time, limit int) ([]*SecretLeaseRecord, error)
+	MarkSecretLeaseRevoked(ctx context.Context, leaseID uuid.UUID, finalStatus string, revokedAt time.Time) error
+	MarkSecretLeaseRevocationFailed(ctx context.Context, leaseID uuid.UUID, errMsg string) error
+}

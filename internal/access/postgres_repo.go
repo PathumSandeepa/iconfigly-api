@@ -562,3 +562,235 @@ func (o *postgresOutboxEnqueuer) Enqueue(ctx context.Context, event OutboxEventI
 
 	return nil
 }
+
+// NewPostgresDynamicLeaseStore creates a PostgreSQL-backed DynamicLeaseStore.
+func NewPostgresDynamicLeaseStore(txManager *database.TxManager) DynamicLeaseStore {
+	return &postgresRepository{txManager: txManager}
+}
+
+func (r *postgresRepository) FindDynamicSecretRefsForResource(
+	ctx context.Context,
+	orgID, projectID, envID, resourceID uuid.UUID,
+) ([]DynamicSecretRefInfo, error) {
+	conn := r.txManager.Conn(ctx)
+
+	query := `
+		SELECT sr.id, sr.provider_type, sr.secret_uri, sr.dynamic_role_name,
+		       sr.max_lease_ttl_seconds, r.connection_metadata
+		FROM secret_refs sr
+		JOIN resources r ON r.id = sr.resource_id
+		WHERE sr.organization_id = $1
+		  AND sr.project_id = $2
+		  AND sr.environment_id = $3
+		  AND sr.resource_id = $4
+		  AND sr.engine_type = 'DATABASE_DYNAMIC'
+		ORDER BY sr.created_at ASC
+	`
+
+	rows, err := conn.Query(ctx, query, orgID, projectID, envID, resourceID)
+	if err != nil {
+		return nil, fmt.Errorf("find dynamic secret refs for resource: %w", err)
+	}
+	defer rows.Close()
+
+	var refs []DynamicSecretRefInfo
+	for rows.Next() {
+		var info DynamicSecretRefInfo
+		var metaBytes []byte
+		if err := rows.Scan(
+			&info.ID,
+			&info.ProviderType,
+			&info.SecretURI,
+			&info.DynamicRoleName,
+			&info.MaxLeaseTTLSeconds,
+			&metaBytes,
+		); err != nil {
+			return nil, fmt.Errorf("scan dynamic secret ref: %w", err)
+		}
+
+		info.ResourceHost = "localhost"
+		info.ResourcePort = 5432
+		info.ResourceDatabase = "iconfigly"
+		if len(metaBytes) > 0 {
+			var meta struct {
+				Host     string `json:"host"`
+				Port     int    `json:"port"`
+				Database string `json:"database"`
+			}
+			if err := json.Unmarshal(metaBytes, &meta); err == nil {
+				if strings.TrimSpace(meta.Host) != "" {
+					info.ResourceHost = strings.TrimSpace(meta.Host)
+				}
+				if meta.Port > 0 {
+					info.ResourcePort = meta.Port
+				}
+				if strings.TrimSpace(meta.Database) != "" {
+					info.ResourceDatabase = strings.TrimSpace(meta.Database)
+				}
+			}
+		}
+
+		refs = append(refs, info)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate dynamic secret refs: %w", err)
+	}
+
+	return refs, nil
+}
+
+func (r *postgresRepository) CreateSecretLease(ctx context.Context, lease *SecretLeaseRecord) error {
+	conn := r.txManager.Conn(ctx)
+
+	if lease.ID == uuid.Nil {
+		lease.ID = uuid.Must(uuid.NewV7())
+	}
+	if lease.IssuedAt.IsZero() {
+		lease.IssuedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	if lease.Status == "" {
+		lease.Status = "ACTIVE"
+	}
+
+	query := `
+		INSERT INTO secret_leases (
+			id, organization_id, project_id, environment_id,
+			access_request_id, secret_ref_id, user_id, provider_type,
+			openbao_lease_id, ephemeral_username, lease_ttl_seconds,
+			status, revocation_attempts, last_error,
+			issued_at, expires_at, revoked_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+	`
+
+	if _, err := conn.Exec(ctx, query,
+		lease.ID,
+		lease.OrganizationID,
+		lease.ProjectID,
+		lease.EnvironmentID,
+		lease.AccessRequestID,
+		lease.SecretRefID,
+		lease.UserID,
+		lease.ProviderType,
+		lease.OpenBaoLeaseID,
+		lease.EphemeralUsername,
+		lease.LeaseTTLSeconds,
+		lease.Status,
+		lease.RevocationAttempts,
+		lease.LastError,
+		lease.IssuedAt,
+		lease.ExpiresAt,
+		lease.RevokedAt,
+	); err != nil {
+		return fmt.Errorf("insert secret lease: %w", err)
+	}
+
+	return nil
+}
+
+const secretLeaseSelectCols = `
+	SELECT id, organization_id, project_id, environment_id,
+	       access_request_id, secret_ref_id, user_id, provider_type,
+	       openbao_lease_id, ephemeral_username, lease_ttl_seconds,
+	       status, revocation_attempts, last_error,
+	       issued_at, expires_at, revoked_at
+	FROM secret_leases
+`
+
+func (r *postgresRepository) ListActiveLeasesByAccessRequest(ctx context.Context, orgID, accessRequestID uuid.UUID) ([]*SecretLeaseRecord, error) {
+	conn := r.txManager.Conn(ctx)
+	query := secretLeaseSelectCols + `
+		WHERE organization_id = $1 AND access_request_id = $2 AND status = 'ACTIVE'
+		ORDER BY issued_at ASC
+	`
+	return querySecretLeaseRecords(ctx, conn, query, orgID, accessRequestID)
+}
+
+func (r *postgresRepository) ListLeasesNeedingRevocation(ctx context.Context, now time.Time, limit int) ([]*SecretLeaseRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	conn := r.txManager.Conn(ctx)
+	query := secretLeaseSelectCols + `
+		WHERE status = 'REVOCATION_FAILED'
+		   OR (status = 'ACTIVE' AND expires_at <= $1)
+		ORDER BY expires_at ASC
+		LIMIT $2
+	`
+	return querySecretLeaseRecords(ctx, conn, query, now.UTC(), limit)
+}
+
+func (r *postgresRepository) MarkSecretLeaseRevoked(ctx context.Context, leaseID uuid.UUID, finalStatus string, revokedAt time.Time) error {
+	conn := r.txManager.Conn(ctx)
+	ts := revokedAt.UTC().Truncate(time.Microsecond)
+
+	tag, err := conn.Exec(ctx, `
+		UPDATE secret_leases
+		SET status = $2, revoked_at = $3, last_error = ''
+		WHERE id = $1
+	`, leaseID, finalStatus, ts)
+	if err != nil {
+		return fmt.Errorf("mark secret lease revoked: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.NotFound("secret lease")
+	}
+	return nil
+}
+
+func (r *postgresRepository) MarkSecretLeaseRevocationFailed(ctx context.Context, leaseID uuid.UUID, errMsg string) error {
+	conn := r.txManager.Conn(ctx)
+
+	tag, err := conn.Exec(ctx, `
+		UPDATE secret_leases
+		SET status = 'REVOCATION_FAILED',
+		    revocation_attempts = revocation_attempts + 1,
+		    last_error = $2
+		WHERE id = $1
+	`, leaseID, errMsg)
+	if err != nil {
+		return fmt.Errorf("mark secret lease revocation failed: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.NotFound("secret lease")
+	}
+	return nil
+}
+
+func querySecretLeaseRecords(ctx context.Context, conn database.DBTX, query string, args ...any) ([]*SecretLeaseRecord, error) {
+	rows, err := conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query secret lease records: %w", err)
+	}
+	defer rows.Close()
+
+	var leases []*SecretLeaseRecord
+	for rows.Next() {
+		var l SecretLeaseRecord
+		if err := rows.Scan(
+			&l.ID,
+			&l.OrganizationID,
+			&l.ProjectID,
+			&l.EnvironmentID,
+			&l.AccessRequestID,
+			&l.SecretRefID,
+			&l.UserID,
+			&l.ProviderType,
+			&l.OpenBaoLeaseID,
+			&l.EphemeralUsername,
+			&l.LeaseTTLSeconds,
+			&l.Status,
+			&l.RevocationAttempts,
+			&l.LastError,
+			&l.IssuedAt,
+			&l.ExpiresAt,
+			&l.RevokedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan secret lease record: %w", err)
+		}
+		leases = append(leases, &l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate secret lease records: %w", err)
+	}
+	return leases, nil
+}

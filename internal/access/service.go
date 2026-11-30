@@ -8,7 +8,9 @@ import (
 
 	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
+	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 	"github.com/google/uuid"
 )
 
@@ -26,13 +28,19 @@ type ListBindingsFilter struct {
 	ScopeID   uuid.UUID `json:"scope_id"`
 }
 
+type providerRouter interface {
+	ForType(providerType string) (secretprovider.SecretProvider, error)
+}
+
 type Service struct {
-	repo       AccessRepository
-	reqRepo    AccessRequestRepository
-	authorizer *Authorizer
-	auditSvc   *audit.Service
-	outbox     OutboxEnqueuer
-	txManager  *database.TxManager
+	repo           AccessRepository
+	reqRepo        AccessRequestRepository
+	leaseStore     DynamicLeaseStore
+	secretProvider secretprovider.SecretProvider
+	authorizer     *Authorizer
+	auditSvc       *audit.Service
+	outbox         OutboxEnqueuer
+	txManager      *database.TxManager
 }
 
 func NewService(
@@ -58,14 +66,39 @@ func NewServiceWithTemporaryAccess(
 	outbox OutboxEnqueuer,
 	txManager *database.TxManager,
 ) *Service {
+	var store DynamicLeaseStore
+	if ls, ok := reqRepo.(DynamicLeaseStore); ok {
+		store = ls
+	}
 	return &Service{
 		repo:       repo,
 		reqRepo:    reqRepo,
+		leaseStore: store,
 		authorizer: authorizer,
 		auditSvc:   auditSvc,
 		outbox:     outbox,
 		txManager:  txManager,
 	}
+}
+
+// WithDynamicLeases attaches a SecretProvider (or ProviderRegistry) and DynamicLeaseStore
+// for dynamic database credential issuance and OpenBao lease revocation.
+func (s *Service) WithDynamicLeases(provider secretprovider.SecretProvider, store DynamicLeaseStore) *Service {
+	s.secretProvider = provider
+	if store != nil {
+		s.leaseStore = store
+	}
+	return s
+}
+
+func (s *Service) secretProviderFor(providerType string) (secretprovider.SecretProvider, error) {
+	if s.secretProvider == nil {
+		return nil, apperror.Internal(fmt.Errorf("secret provider not configured"))
+	}
+	if router, ok := s.secretProvider.(providerRouter); ok {
+		return router.ForType(providerType)
+	}
+	return s.secretProvider, nil
 }
 
 func (s *Service) GrantRole(ctx context.Context, actor Actor, targetScope Scope, cmd GrantRoleCmd) (*RoleBinding, error) {
@@ -527,6 +560,8 @@ func (s *Service) RevokeTemporaryAccess(
 		return nil, err
 	}
 
+	s.revokeLinkedDynamicLeases(ctx, req.OrganizationID, req.ID, "REVOKED", now)
+
 	return req, nil
 }
 
@@ -567,6 +602,10 @@ func (s *Service) ExpireOverdueLeases(ctx context.Context, now time.Time) (int, 
 	}
 
 	expiredCount := 0
+	var expiredReqIDs []struct {
+		orgID uuid.UUID
+		reqID uuid.UUID
+	}
 	err := s.txManager.WithTx(ctx, func(txCtx context.Context) error {
 		overdue, err := s.reqRepo.FindOverdueActiveRequests(txCtx, now, 100)
 		if err != nil {
@@ -610,6 +649,10 @@ func (s *Service) ExpireOverdueLeases(ctx context.Context, now time.Time) (int, 
 				return err
 			}
 
+			expiredReqIDs = append(expiredReqIDs, struct {
+				orgID uuid.UUID
+				reqID uuid.UUID
+			}{orgID: req.OrganizationID, reqID: req.ID})
 			expiredCount++
 		}
 
@@ -619,7 +662,250 @@ func (s *Service) ExpireOverdueLeases(ctx context.Context, now time.Time) (int, 
 		return 0, err
 	}
 
+	for _, item := range expiredReqIDs {
+		s.revokeLinkedDynamicLeases(ctx, item.orgID, item.reqID, "EXPIRED", now)
+	}
+
 	return expiredCount, nil
+}
+
+// IssueDynamicCredentialsForAccess issues a short-lived OpenBao database credential lease
+// for an active Temporary Access Request belonging to the authenticated requester.
+func (s *Service) IssueDynamicCredentialsForAccess(
+	ctx context.Context,
+	actor Actor,
+	projectID, reqID uuid.UUID,
+) (*EphemeralCredentialsDTO, error) {
+	if s.reqRepo == nil || s.leaseStore == nil || s.secretProvider == nil {
+		return nil, apperror.Internal(fmt.Errorf("dynamic credential dependencies not configured"))
+	}
+
+	req, err := s.reqRepo.GetRequestByID(ctx, actor.OrganizationID, projectID, reqID)
+	if err != nil {
+		return nil, err
+	}
+
+	if actor.UserID != req.RequesterUserID {
+		return nil, apperror.Forbidden("only the access request owner may retrieve dynamic database credentials")
+	}
+	if req.Status != AccessRequestActive || req.ExpiresAt == nil {
+		return nil, apperror.Conflict("temporary access request must be ACTIVE to issue dynamic credentials")
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	remainingTTL := req.ExpiresAt.Sub(now)
+	if remainingTTL <= 0 {
+		return nil, apperror.Conflict("temporary access request has already expired")
+	}
+	if req.ScopeType != ScopeResource {
+		return nil, apperror.Validation("dynamic database credentials require a RESOURCE-scoped access request", map[string]string{
+			"scope_type": "must be RESOURCE",
+		})
+	}
+
+	refs, err := s.leaseStore.FindDynamicSecretRefsForResource(ctx, req.OrganizationID, req.ProjectID, req.EnvironmentID, req.ScopeID)
+	if err != nil {
+		return nil, err
+	}
+	selectedRef, err := selectDynamicSecretRef(refs, req.RequestedRole)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveTTL := remainingTTL
+	if selectedRef.MaxLeaseTTLSeconds > 0 {
+		maxDur := time.Duration(selectedRef.MaxLeaseTTLSeconds) * time.Second
+		if effectiveTTL > maxDur {
+			effectiveTTL = maxDur
+		}
+	}
+
+	prov, err := s.secretProviderFor(selectedRef.ProviderType)
+	if err != nil {
+		return nil, err
+	}
+	dynLease, err := prov.IssueDynamicLease(ctx, selectedRef.SecretURI, effectiveTTL)
+	if err != nil {
+		return nil, err
+	}
+
+	leaseExpiresAt := *req.ExpiresAt
+	if !dynLease.ExpiresAt.IsZero() && dynLease.ExpiresAt.Before(leaseExpiresAt) {
+		leaseExpiresAt = dynLease.ExpiresAt
+	}
+	ttlSeconds := dynLease.TTLSeconds
+	if ttlSeconds <= 0 {
+		ttlSeconds = max(int(effectiveTTL.Seconds()), 1)
+	}
+
+	record := &SecretLeaseRecord{
+		ID:                uuid.Must(uuid.NewV7()),
+		OrganizationID:    req.OrganizationID,
+		ProjectID:         req.ProjectID,
+		EnvironmentID:     req.EnvironmentID,
+		AccessRequestID:   &req.ID,
+		SecretRefID:       selectedRef.ID,
+		UserID:            actor.UserID,
+		ProviderType:      selectedRef.ProviderType,
+		OpenBaoLeaseID:    dynLease.LeaseID,
+		EphemeralUsername: dynLease.Username,
+		LeaseTTLSeconds:   ttlSeconds,
+		Status:            "ACTIVE",
+		IssuedAt:          now,
+		ExpiresAt:         leaseExpiresAt,
+	}
+
+	err = s.txManager.WithTx(ctx, func(txCtx context.Context) error {
+		if err := s.leaseStore.CreateSecretLease(txCtx, record); err != nil {
+			return err
+		}
+		req.SecretLeaseID = &dynLease.LeaseID
+		if err := s.reqRepo.UpdateRequest(txCtx, req); err != nil {
+			return err
+		}
+		if s.auditSvc != nil {
+			if _, err := s.auditSvc.Record(txCtx, audit.RecordCmd{
+				OrganizationID: actor.OrganizationID,
+				ActorUserID:    &actor.UserID,
+				Action:         "access.dynamic_lease_issued",
+				TargetType:     audit.TargetTypeResource,
+				TargetID:       req.ScopeID,
+				EnvironmentID:  &req.EnvironmentID,
+				IPAddress:      actor.ClientIP,
+				Metadata: redact.SanitizeMap(map[string]any{
+					"access_request_id":  req.ID.String(),
+					"secret_lease_id":    record.ID.String(),
+					"openbao_lease_id":   record.OpenBaoLeaseID,
+					"ephemeral_username": record.EphemeralUsername,
+					"secret_ref_id":      selectedRef.ID.String(),
+					"expires_at":         leaseExpiresAt.Format(time.RFC3339),
+				}),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// Best-effort cleanup in OpenBao if control-plane persistence failed.
+		_ = prov.RevokeLease(ctx, dynLease.LeaseID)
+		return nil, err
+	}
+
+	connCmd := fmt.Sprintf("psql \"postgres://%s:<password>@%s:%d/%s?sslmode=disable\"",
+		dynLease.Username, selectedRef.ResourceHost, selectedRef.ResourcePort, selectedRef.ResourceDatabase)
+
+	return &EphemeralCredentialsDTO{
+		LeaseID:           dynLease.LeaseID,
+		SecretLeaseID:     record.ID,
+		Username:          dynLease.Username,
+		Password:          dynLease.Password.Expose(),
+		Host:              selectedRef.ResourceHost,
+		Port:              selectedRef.ResourcePort,
+		DatabaseName:      selectedRef.ResourceDatabase,
+		TTLSeconds:        ttlSeconds,
+		ExpiresAt:         leaseExpiresAt,
+		ConnectionCommand: connCmd,
+	}, nil
+}
+
+// RetryFailedLeaseRevocations sweeps overdue ACTIVE and REVOCATION_FAILED secret_leases
+// and guarantees OpenBao revokes and drops the ephemeral SQL user.
+func (s *Service) RetryFailedLeaseRevocations(ctx context.Context, now time.Time) (int, error) {
+	if s.leaseStore == nil || s.secretProvider == nil {
+		return 0, nil
+	}
+
+	leases, err := s.leaseStore.ListLeasesNeedingRevocation(ctx, now, 100)
+	if err != nil {
+		return 0, err
+	}
+
+	revokedCount := 0
+	for _, lease := range leases {
+		finalStatus := "REVOKED"
+		if !lease.ExpiresAt.After(now) {
+			finalStatus = "EXPIRED"
+		}
+		if s.revokeStoredLease(ctx, lease, finalStatus, now) {
+			revokedCount++
+		}
+	}
+
+	return revokedCount, nil
+}
+
+func (s *Service) revokeLinkedDynamicLeases(ctx context.Context, orgID, accessRequestID uuid.UUID, finalStatus string, revokedAt time.Time) {
+	if s.leaseStore == nil || s.secretProvider == nil {
+		return
+	}
+	leases, err := s.leaseStore.ListActiveLeasesByAccessRequest(ctx, orgID, accessRequestID)
+	if err != nil {
+		return
+	}
+	for _, lease := range leases {
+		s.revokeStoredLease(ctx, lease, finalStatus, revokedAt)
+	}
+}
+
+func (s *Service) revokeStoredLease(ctx context.Context, lease *SecretLeaseRecord, finalStatus string, revokedAt time.Time) bool {
+	prov, err := s.secretProviderFor(lease.ProviderType)
+	if err != nil {
+		_ = s.leaseStore.MarkSecretLeaseRevocationFailed(ctx, lease.ID, err.Error())
+		return false
+	}
+
+	if err := prov.RevokeLease(ctx, lease.OpenBaoLeaseID); err != nil {
+		_ = s.leaseStore.MarkSecretLeaseRevocationFailed(ctx, lease.ID, err.Error())
+		return false
+	}
+
+	if err := s.leaseStore.MarkSecretLeaseRevoked(ctx, lease.ID, finalStatus, revokedAt); err != nil {
+		return false
+	}
+
+	if s.auditSvc != nil {
+		_ = s.txManager.WithTx(ctx, func(txCtx context.Context) error {
+			_, err := s.auditSvc.Record(txCtx, audit.RecordCmd{
+				OrganizationID: lease.OrganizationID,
+				ActorType:      audit.ActorTypeSystem,
+				Action:         "access.dynamic_lease_revoked",
+				TargetType:     audit.TargetTypeResource,
+				TargetID:       lease.SecretRefID,
+				EnvironmentID:  &lease.EnvironmentID,
+				Metadata: redact.SanitizeMap(map[string]any{
+					"secret_lease_id":    lease.ID.String(),
+					"openbao_lease_id":   lease.OpenBaoLeaseID,
+					"ephemeral_username": lease.EphemeralUsername,
+					"final_status":       finalStatus,
+				}),
+			})
+			return err
+		})
+	}
+
+	return true
+}
+
+func selectDynamicSecretRef(refs []DynamicSecretRefInfo, role RoleName) (DynamicSecretRefInfo, error) {
+	if len(refs) == 0 {
+		return DynamicSecretRefInfo{}, apperror.NotFound("dynamic database secret reference for resource")
+	}
+
+	wantReadOnly := role == RoleViewer
+	for _, ref := range refs {
+		haystack := strings.ToLower(ref.DynamicRoleName + " " + ref.SecretURI)
+		isRO := strings.Contains(haystack, "readonly") || strings.Contains(haystack, "read-only") || strings.HasSuffix(strings.ToLower(ref.DynamicRoleName), "_ro")
+		isRW := strings.Contains(haystack, "readwrite") || strings.Contains(haystack, "read-write") || strings.HasSuffix(strings.ToLower(ref.DynamicRoleName), "_rw")
+		if wantReadOnly && isRO {
+			return ref, nil
+		}
+		if !wantReadOnly && isRW {
+			return ref, nil
+		}
+	}
+
+	return refs[0], nil
 }
 
 func scopeForAccessRequest(req *AccessRequest) Scope {
