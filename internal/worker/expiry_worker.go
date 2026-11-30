@@ -10,6 +10,11 @@ type LeaseExpirer interface {
 	ExpireOverdueLeases(ctx context.Context, now time.Time) (int, error)
 }
 
+// LeaseRevocationRetrier optionally retries OpenBao lease revocations that previously failed.
+type LeaseRevocationRetrier interface {
+	RetryFailedLeaseRevocations(ctx context.Context, now time.Time) (int, error)
+}
+
 type ExpiryWorker struct {
 	expirer      LeaseExpirer
 	pollInterval time.Duration
@@ -38,7 +43,19 @@ func (w *ExpiryWorker) RunOnce(ctx context.Context) (int, error) {
 	if w.expirer == nil {
 		return 0, nil
 	}
-	return w.expirer.ExpireOverdueLeases(ctx, time.Now().UTC())
+	now := time.Now().UTC()
+	expired, err := w.expirer.ExpireOverdueLeases(ctx, now)
+	if err != nil {
+		return expired, err
+	}
+	if retrier, ok := w.expirer.(LeaseRevocationRetrier); ok {
+		retried, retryErr := retrier.RetryFailedLeaseRevocations(ctx, now)
+		if retryErr != nil {
+			return expired + retried, retryErr
+		}
+		expired += retried
+	}
+	return expired, nil
 }
 
 func (w *ExpiryWorker) Start(ctx context.Context) {

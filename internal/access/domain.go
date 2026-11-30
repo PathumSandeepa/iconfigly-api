@@ -404,3 +404,52 @@ func (r *AccessRequest) ValidateApproval(approverID uuid.UUID, _ time.Time) erro
 	}
 	return nil
 }
+
+// DynamicSecretRefInfo carries the minimal metadata needed by access.Service
+// to issue an ephemeral database credential lease for a resource.
+type DynamicSecretRefInfo struct {
+	ID                 uuid.UUID
+	ProviderType       string
+	SecretURI          string
+	DynamicRoleName    string
+	MaxLeaseTTLSeconds int
+	ResourceHost       string
+	ResourcePort       int
+	ResourceDatabase   string
+}
+
+// SecretLeaseRecord mirrors a row in secret_leases without ever storing raw passwords.
+type SecretLeaseRecord struct {
+	ID                 uuid.UUID  `json:"id"`
+	OrganizationID     uuid.UUID  `json:"organization_id"`
+	ProjectID          uuid.UUID  `json:"project_id"`
+	EnvironmentID      uuid.UUID  `json:"environment_id"`
+	AccessRequestID    *uuid.UUID `json:"access_request_id,omitempty"`
+	SecretRefID        uuid.UUID  `json:"secret_ref_id"`
+	UserID             uuid.UUID  `json:"user_id"`
+	ProviderType       string     `json:"provider_type"`
+	OpenBaoLeaseID     string     `json:"openbao_lease_id"`
+	EphemeralUsername  string     `json:"ephemeral_username"`
+	LeaseTTLSeconds    int        `json:"lease_ttl_seconds"`
+	Status             string     `json:"status"`
+	RevocationAttempts int        `json:"revocation_attempts"`
+	LastError          string     `json:"last_error,omitempty"`
+	IssuedAt           time.Time  `json:"issued_at"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	RevokedAt          *time.Time `json:"revoked_at,omitempty"`
+}
+
+// EphemeralCredentialsDTO is returned once over HTTPS when a requester fetches
+// dynamic OpenBao database credentials for an active AccessRequest.
+type EphemeralCredentialsDTO struct {
+	LeaseID           string    `json:"lease_id"`
+	SecretLeaseID     uuid.UUID `json:"secret_lease_id"`
+	Username          string    `json:"username"`
+	Password          string    `json:"password"`
+	Host              string    `json:"host"`
+	Port              int       `json:"port"`
+	DatabaseName      string    `json:"database_name"`
+	TTLSeconds        int       `json:"ttl_seconds"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	ConnectionCommand string    `json:"connection_command"`
+}

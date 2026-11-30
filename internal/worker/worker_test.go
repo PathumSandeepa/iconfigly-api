@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,10 +21,12 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/notification"
+	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
 	"github.com/PathumSandeepa/iconfigly-api/internal/user"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -489,5 +494,160 @@ func TestExpiryWorker_ExpiresOverdueLeases(t *testing.T) {
 	}
 	if outboxCount != 1 {
 		t.Fatalf("expected 1 access.expired outbox event, got %d", outboxCount)
+	}
+}
+
+func TestExpiryWorker_LiveOpenBaoDynamicLeaseIssueConnectAndRevoke(t *testing.T) {
+	pool := openWorkerTestPool(t)
+	openbaoAddr := strings.TrimSpace(os.Getenv("ICONFIGLY_OPENBAO_ADDR"))
+	openbaoToken := strings.TrimSpace(os.Getenv("ICONFIGLY_OPENBAO_TOKEN"))
+	if openbaoAddr == "" || openbaoToken == "" {
+		t.Skip("ICONFIGLY_OPENBAO_ADDR / ICONFIGLY_OPENBAO_TOKEN not set; skipping live OpenBao+PG integration test")
+	}
+
+	ctx := context.Background()
+	baoProv, err := secretprovider.NewOpenBaoProvider(openbaoAddr, openbaoToken, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenBaoProvider: %v", err)
+	}
+	registry := secretprovider.NewRegistry(secretprovider.ProviderTypeOpenBao, baoProv, secretprovider.NewMockProvider())
+
+	orgID := uuid.Must(uuid.NewV7())
+	requesterID := uuid.Must(uuid.NewV7())
+	approverID := uuid.Must(uuid.NewV7())
+	teamID := uuid.Must(uuid.NewV7())
+	projectID := uuid.Must(uuid.NewV7())
+	envID := uuid.Must(uuid.NewV7())
+	resID := uuid.Must(uuid.NewV7())
+	secRefID := uuid.Must(uuid.NewV7())
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM secret_leases WHERE organization_id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM secret_refs WHERE organization_id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM resources WHERE organization_id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM teams WHERE organization_id = $1`, orgID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organizations WHERE id = $1`, orgID)
+	})
+
+	if _, err := pool.Exec(ctx, `INSERT INTO organizations (id, slug, name) VALUES ($1, $2, 'Live Bao Org')`, orgID, "bao-org-"+orgID.String()); err != nil {
+		t.Fatalf("seed org: %v", err)
+	}
+	for _, uid := range []uuid.UUID{requesterID, approverID} {
+		if _, err := pool.Exec(ctx, `INSERT INTO users (id, organization_id, email, full_name, password_hash, is_super_admin) VALUES ($1, $2, $3, 'Live User', 'hash', true)`, uid, orgID, "live-"+uid.String()+"@example.com"); err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO teams (id, organization_id, slug, name) VALUES ($1, $2, 'pay-team', 'Payments Team')`, teamID, orgID); err != nil {
+		t.Fatalf("seed team: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO projects (id, organization_id, slug, name, description) VALUES ($1, $2, $3, 'Payments', '')`, projectID, orgID, "proj-"+projectID.String()); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO environments (id, organization_id, project_id, slug, name, tier_order, is_production, required_approvals) VALUES ($1, $2, $3, 'prod', 'Production', 4, true, 1)`, envID, orgID, projectID); err != nil {
+		t.Fatalf("seed env: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO resources (id, organization_id, project_id, environment_id, owner_team_id, slug, name, resource_type, connection_metadata) VALUES ($1, $2, $3, $4, $5, 'payments-db', 'Payments DB', 'POSTGRES', '{"host":"postgres","port":5432,"database":"iconfigly"}'::jsonb)`, resID, orgID, projectID, envID, teamID); err != nil {
+		t.Fatalf("seed resource: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO secret_refs (id, organization_id, project_id, environment_id, resource_id, ref_key, provider_type, engine_type, dynamic_role_name, max_lease_ttl_seconds, secret_uri, created_by) VALUES ($1, $2, $3, $4, $5, 'DYNAMIC_RO', 'OPENBAO', 'DATABASE_DYNAMIC', 'payments-db-readonly', 3600, 'openbao://database/creds/payments-db-readonly', $6)`, secRefID, orgID, projectID, envID, resID, approverID); err != nil {
+		t.Fatalf("seed dynamic secret_ref: %v", err)
+	}
+
+	txManager := database.NewTxManager(pool)
+	accessRepo := access.NewPostgresRepository(txManager)
+	reqRepo := access.NewPostgresAccessRequestRepository(txManager)
+	auditSvc := audit.NewService(audit.NewPostgresRepository(txManager), txManager)
+	outbox := access.NewPostgresOutboxEnqueuer(txManager)
+	accessSvc := access.NewServiceWithTemporaryAccess(
+		accessRepo,
+		reqRepo,
+		access.NewAuthorizer(accessRepo),
+		auditSvc,
+		outbox,
+		txManager,
+	).WithDynamicLeases(registry, access.NewPostgresDynamicLeaseStore(txManager))
+
+	requester := access.Actor{UserID: requesterID, OrganizationID: orgID, IsSuperAdmin: true}
+	approver := access.Actor{UserID: approverID, OrganizationID: orgID, IsSuperAdmin: true}
+
+	req, err := accessSvc.RequestTemporaryAccess(ctx, requester, projectID, access.RequestAccessCmd{
+		EnvironmentID:   envID,
+		ScopeType:       access.ScopeResource,
+		ScopeID:         resID,
+		RequestedRole:   access.RoleViewer,
+		DurationMinutes: 15,
+		Reason:          "Inspect read-only production table during test",
+	})
+	if err != nil {
+		t.Fatalf("RequestTemporaryAccess: %v", err)
+	}
+	if _, err := accessSvc.ReviewTemporaryAccess(ctx, approver, projectID, req.ID, "APPROVED", "ok"); err != nil {
+		t.Fatalf("ReviewTemporaryAccess: %v", err)
+	}
+
+	creds, err := accessSvc.IssueDynamicCredentialsForAccess(ctx, requester, projectID, req.ID)
+	if err != nil {
+		t.Fatalf("IssueDynamicCredentialsForAccess: %v", err)
+	}
+	if creds.Username == "" || creds.Password == "" || creds.LeaseID == "" {
+		t.Fatalf("incomplete dynamic credentials returned: %+v", creds)
+	}
+
+	// Verify the OpenBao-created PostgreSQL user actually connects and queries.
+	parsedDBURL, err := url.Parse(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("parse DATABASE_URL: %v", err)
+	}
+	ephemeralDSN := fmt.Sprintf("postgres://%s:%s@%s%s?sslmode=disable",
+		url.QueryEscape(creds.Username), url.QueryEscape(creds.Password), parsedDBURL.Host, parsedDBURL.Path)
+
+	ephConn, err := pgx.Connect(ctx, ephemeralDSN)
+	if err != nil {
+		t.Fatalf("ephemeral user pgx.Connect failed before revocation: %v", err)
+	}
+	var activeUser string
+	if err := ephConn.QueryRow(ctx, `SELECT current_user`).Scan(&activeUser); err != nil {
+		_ = ephConn.Close(ctx)
+		t.Fatalf("ephemeral user SELECT current_user failed: %v", err)
+	}
+	_ = ephConn.Close(ctx)
+	if activeUser != creds.Username {
+		t.Fatalf("current_user = %q, want %q", activeUser, creds.Username)
+	}
+
+	// Backdate access_requests + secret_leases to simulate lease TTL expiry.
+	if _, err := pool.Exec(ctx, `UPDATE access_requests SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, req.ID); err != nil {
+		t.Fatalf("backdate access_request: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE secret_leases SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, creds.SecretLeaseID); err != nil {
+		t.Fatalf("backdate secret_lease: %v", err)
+	}
+
+	w := NewExpiryWorker(accessSvc, time.Minute, nil)
+	if _, err := w.RunOnce(ctx); err != nil {
+		t.Fatalf("ExpiryWorker RunOnce failed: %v", err)
+	}
+
+	// Ephemeral SQL user must be dropped immediately and rejected by PostgreSQL.
+	badConn, connErr := pgx.Connect(ctx, ephemeralDSN)
+	if connErr == nil {
+		_ = badConn.Close(ctx)
+		t.Fatal("expected ephemeral PostgreSQL login to fail after ExpiryWorker revocation")
+	}
+
+	var leaseStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM secret_leases WHERE id = $1`, creds.SecretLeaseID).Scan(&leaseStatus); err != nil {
+		t.Fatalf("query secret_lease status: %v", err)
+	}
+	if leaseStatus != "EXPIRED" {
+		t.Fatalf("expected secret_lease status EXPIRED, got %s", leaseStatus)
+	}
+
+	var leakedCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE organization_id = $1 AND metadata::text LIKE $2`, orgID, "%"+creds.Password+"%").Scan(&leakedCount); err != nil {
+		t.Fatalf("check audit_logs for password leakage: %v", err)
+	}
+	if leakedCount != 0 {
+		t.Fatalf("found %d audit_logs rows containing ephemeral password", leakedCount)
 	}
 }
