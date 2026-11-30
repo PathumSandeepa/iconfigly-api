@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -733,4 +734,154 @@ func (f *fakeTeamRepo) GetByID(_ context.Context, orgID, teamID uuid.UUID) (*tea
 		return &team.Team{ID: teamID, OrganizationID: orgID, Slug: s, Name: "Payments Team"}, nil
 	}
 	return nil, apperror.NotFound("team")
+}
+
+func TestChangeRequestSecretRotationWithOpenBaoRegistry(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("DATABASE_URL not set; skipping PostgreSQL integration test")
+	}
+
+	pool, err := database.NewPostgres(dbURL)
+	if err != nil {
+		t.Fatalf("connect to PostgreSQL: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	ctx := context.Background()
+	suffix := uuid.NewString()[:8]
+
+	mustID := func(query string, args ...any) uuid.UUID {
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+			t.Fatalf("query %s: %v", query, err)
+		}
+		return id
+	}
+
+	orgID := mustID(`INSERT INTO organizations (slug, name) VALUES ($1, 'Bao Rot Org') RETURNING id`, "bao-org-"+suffix)
+	aliceID := mustID(`INSERT INTO users (organization_id, email, full_name, password_hash, is_super_admin) VALUES ($1, $2, 'Alice', 'h', true) RETURNING id`, orgID, "alice-"+suffix+"@example.com")
+	bobID := mustID(`INSERT INTO users (organization_id, email, full_name, password_hash, is_super_admin) VALUES ($1, $2, 'Bob', 'h', true) RETURNING id`, orgID, "bob-"+suffix+"@example.com")
+	teamID := mustID(`INSERT INTO teams (organization_id, slug, name) VALUES ($1, 'pay-team', 'Payments Team') RETURNING id`, orgID)
+	projectID := mustID(`INSERT INTO projects (organization_id, slug, name) VALUES ($1, $2, 'Core Banking') RETURNING id`, orgID, "bao-proj-"+suffix)
+	uatEnvID := mustID(`INSERT INTO environments (organization_id, project_id, slug, name, tier_order, is_production, required_approvals) VALUES ($1, $2, 'uat', 'UAT', 3, false, 1) RETURNING id`, orgID, projectID)
+	serviceID := mustID(`INSERT INTO services (organization_id, project_id, owner_team_id, slug, name) VALUES ($1, $2, $3, 'payment-service', 'Payment Service') RETURNING id`, orgID, projectID, teamID)
+	resID := mustID(`INSERT INTO resources (organization_id, project_id, environment_id, owner_team_id, slug, name, resource_type) VALUES ($1, $2, $3, $4, 'payments-db', 'Payments DB', 'POSTGRES') RETURNING id`, orgID, projectID, uatEnvID, teamID)
+	secRefID := mustID(`INSERT INTO secret_refs (organization_id, project_id, environment_id, resource_id, ref_key, provider_type, engine_type, secret_uri, created_by) VALUES ($1, $2, $3, $4, 'DB_PASSWORD', 'OPENBAO', 'KV_V2', 'openbao://secret/uat/payments-db#password', $5) RETURNING id`, orgID, projectID, uatEnvID, resID, aliceID)
+	if _, err := pool.Exec(ctx, `INSERT INTO service_resource_bindings (organization_id, project_id, environment_id, service_id, resource_id, access_mode) VALUES ($1, $2, $3, $4, $5, 'READ_WRITE')`, orgID, projectID, uatEnvID, serviceID, resID); err != nil {
+		t.Fatalf("bind resource: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM service_resource_bindings WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM resources WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM services WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM teams WHERE organization_id = $1", orgID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM organizations WHERE id = $1", orgID)
+	})
+
+	txManager := database.NewTxManager(pool)
+
+	const initialBaoSecret = "uat-initial-secret-v1"
+	var rotatedBaoSecret string
+	baoVersion := 1
+
+	baoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/secret/data/uat/payments-db" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"data":     map[string]any{"password": initialBaoSecret},
+					"metadata": map[string]any{"version": baoVersion},
+				},
+			})
+		case http.MethodPost:
+			var req struct {
+				Data map[string]any `json:"data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			rotatedBaoSecret, _ = req.Data["password"].(string)
+			baoVersion = 2
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"version": baoVersion},
+			})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer baoSrv.Close()
+
+	baoProv, err := secretprovider.NewOpenBaoProvider(baoSrv.URL, "dev-tok", 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenBaoProvider: %v", err)
+	}
+	registry := secretprovider.NewRegistry(secretprovider.ProviderTypeOpenBao, baoProv, secretprovider.NewMockProvider())
+
+	auditRepo := audit.NewPostgresRepository(txManager)
+	auditSvc := audit.NewService(auditRepo, txManager)
+	accessRepo := access.NewPostgresRepository(txManager)
+	authorizer := access.NewAuthorizer(accessRepo)
+	envRepo := environment.NewPostgresRepository(txManager)
+	resRepo := resource.NewPostgresRepository(txManager)
+	resSvc := resource.NewService(resRepo, nil, authorizer, auditSvc, txManager)
+	svcRepo := service.NewPostgresRepository(txManager)
+	teamRepo := newFakeTeamRepo(orgID, teamID)
+	configRepo := configitem.NewPostgresRepository(txManager)
+	configSvc := configitem.NewService(configRepo, svcRepo, envRepo, authorizer, auditSvc, txManager)
+	secRefRepo := secretref.NewPostgresRepository(txManager)
+	secRefSvc := secretref.NewService(secRefRepo, envRepo, resRepo, svcRepo, registry, authorizer, auditSvc, txManager)
+	impactAnalyzer := impact.NewAnalyzer(impact.NewPostgresRepository(txManager), svcRepo, resRepo, secRefRepo, envRepo, teamRepo)
+	approvalSvc := approval.NewService(approval.NewPostgresRepository(txManager))
+	changeSvc := NewService(NewPostgresRepository(txManager), approvalSvc, impactAnalyzer, configSvc, configRepo, resSvc, secRefSvc, envRepo, authorizer, auditSvc, NewPostgresOutboxEnqueuer(txManager), txManager)
+
+	alice := access.Actor{UserID: aliceID, OrganizationID: orgID, IsSuperAdmin: true}
+	bob := access.Actor{UserID: bobID, OrganizationID: orgID, IsSuperAdmin: true}
+
+	cr, _, err := changeSvc.CreateAndSubmit(ctx, alice, projectID, "bao-rot-"+suffix, CreateChangeCmd{
+		EnvironmentID: uatEnvID,
+		TargetType:    TargetSecretRotation,
+		TargetID:      secRefID,
+		Title:         "Rotate payments-db password in OpenBao",
+		Reason:        "Scheduled cryptographic rotation",
+		ProposedChanges: ProposedChangePayload{
+			RotateSecretRefID: &secRefID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create rotation CR: %v", err)
+	}
+	if _, err := changeSvc.RecordApprovalDecision(ctx, bob, projectID, cr.ID, approval.DecisionApproved, "approved"); err != nil {
+		t.Fatalf("approve rotation CR: %v", err)
+	}
+	applied, err := changeSvc.ApplyChangeRequest(ctx, alice, projectID, cr.ID)
+	if err != nil {
+		t.Fatalf("apply rotation CR: %v", err)
+	}
+	if applied.Status != StatusApplied || baoVersion != 2 || rotatedBaoSecret == "" || rotatedBaoSecret == initialBaoSecret {
+		t.Fatalf("expected APPLIED status and OpenBao v2 rotation, got status=%s ver=%d", applied.Status, baoVersion)
+	}
+
+	refAfter, err := secRefRepo.GetByID(ctx, orgID, projectID, secRefID)
+	if err != nil || refAfter.VersionHint != 2 {
+		t.Fatalf("expected secret_refs.version_hint=2, got %+v err=%v", refAfter, err)
+	}
+	resAfter, err := resRepo.GetByID(ctx, orgID, projectID, resID)
+	if err != nil || resAfter.Version != 2 {
+		t.Fatalf("expected resources.version=2, got %+v err=%v", resAfter, err)
+	}
+
+	entries, err := auditRepo.ListAllByOrg(ctx, orgID)
+	if err != nil {
+		t.Fatalf("list audit logs: %v", err)
+	}
+	for _, e := range entries {
+		raw, _ := json.Marshal(e.Metadata)
+		if strings.Contains(string(raw), initialBaoSecret) || strings.Contains(string(raw), rotatedBaoSecret) {
+			t.Fatalf("audit entry %s leaked OpenBao secret value", e.Action)
+		}
+	}
 }

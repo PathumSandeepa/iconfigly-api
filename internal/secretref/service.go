@@ -13,6 +13,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/service"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 	"github.com/google/uuid"
 )
 
@@ -29,8 +30,13 @@ type ServiceRepository interface {
 	GetByID(ctx context.Context, orgID, projectID, serviceID uuid.UUID) (*service.Service, error)
 }
 
+type providerRouter interface {
+	ForType(providerType string) (secretprovider.SecretProvider, error)
+}
+
 type Service struct {
 	repo       SecretRefRepository
+	leaseRepo  SecretLeaseRepository
 	envRepo    EnvironmentRepository
 	resRepo    ResourceRepository
 	svcRepo    ServiceRepository
@@ -51,8 +57,13 @@ func NewService(
 	auditSvc *audit.Service,
 	txManager *database.TxManager,
 ) *Service {
+	var leaseRepo SecretLeaseRepository
+	if lr, ok := repo.(SecretLeaseRepository); ok {
+		leaseRepo = lr
+	}
 	return &Service{
 		repo:       repo,
+		leaseRepo:  leaseRepo,
 		envRepo:    envRepo,
 		resRepo:    resRepo,
 		svcRepo:    svcRepo,
@@ -61,6 +72,22 @@ func NewService(
 		auditSvc:   auditSvc,
 		txManager:  txManager,
 	}
+}
+
+// WithLeaseRepository attaches a SecretLeaseRepository to an existing Service instance.
+func (s *Service) WithLeaseRepository(leaseRepo SecretLeaseRepository) *Service {
+	s.leaseRepo = leaseRepo
+	return s
+}
+
+func (s *Service) providerFor(pt ProviderType) (secretprovider.SecretProvider, error) {
+	if s.provider == nil {
+		return nil, apperror.Internal(nil)
+	}
+	if router, ok := s.provider.(providerRouter); ok {
+		return router.ForType(string(pt))
+	}
+	return s.provider, nil
 }
 
 func (s *Service) CreateSecretRef(
@@ -104,16 +131,20 @@ func (s *Service) CreateSecretRef(
 	if err != nil {
 		return nil, err
 	}
-	if err := s.provider.ValidateRef(ctx, secretURI.String()); err != nil {
-		return nil, err
-	}
 
 	providerType := cmd.ProviderType
 	if providerType == "" {
 		providerType = ProviderType(s.provider.Name())
 	}
+	prov, err := s.providerFor(providerType)
+	if err != nil {
+		return nil, err
+	}
+	if err := prov.ValidateRef(ctx, secretURI.String()); err != nil {
+		return nil, err
+	}
 
-	ref, err := NewSecretRef(
+	ref, err := NewSecretRefWithEngine(
 		actor.OrganizationID,
 		projectID,
 		cmd.EnvironmentID,
@@ -121,6 +152,9 @@ func (s *Service) CreateSecretRef(
 		cmd.ServiceID,
 		cmd.RefKey,
 		providerType,
+		cmd.EngineType,
+		cmd.DynamicRoleName,
+		cmd.MaxLeaseTTLSeconds,
 		secretURI,
 		cmd.RotationIntervalDays,
 		&actor.UserID,
@@ -144,12 +178,13 @@ func (s *Service) CreateSecretRef(
 				TargetID:       targetID,
 				EnvironmentID:  &ref.EnvironmentID,
 				IPAddress:      actor.ClientIP,
-				Metadata: map[string]any{
+				Metadata: redact.SanitizeMap(map[string]any{
 					"secret_ref_id": ref.ID.String(),
 					"ref_key":       ref.RefKey,
 					"provider_type": string(ref.ProviderType),
+					"engine_type":   string(ref.EngineType),
 					"secret_uri":    ref.SecretURI.String(),
-				},
+				}),
 			})
 			if err != nil {
 				return err
@@ -190,8 +225,99 @@ func (s *Service) ListSecretRefs(
 	return refs, nil
 }
 
+// VerifySecretRef checks live connectivity and existence of a SecretRef in its configured SecretProvider
+// without exposing any secret value.
+func (s *Service) VerifySecretRef(
+	ctx context.Context,
+	actor access.Actor,
+	projectID, secretRefID uuid.UUID,
+) (*VerifySecretRefResult, error) {
+	ref, err := s.repo.GetByID(ctx, actor.OrganizationID, projectID, secretRefID)
+	if err != nil {
+		return nil, err
+	}
+
+	targetScope := accessScopeForRef(actor.OrganizationID, projectID, ref)
+	if err := s.authorizer.Require(ctx, actor, access.VerbCatalogRead, targetScope); err != nil {
+		return nil, err
+	}
+
+	prov, err := s.providerFor(ref.ProviderType)
+	if err != nil {
+		return nil, err
+	}
+
+	if ref.EngineType == EngineDatabaseDynamic {
+		if err := prov.Ping(ctx); err != nil {
+			return nil, err
+		}
+		if err := prov.ValidateRef(ctx, ref.SecretURI.String()); err != nil {
+			return nil, err
+		}
+		return &VerifySecretRefResult{
+			SecretRefID:    ref.ID,
+			ProviderType:   ref.ProviderType,
+			EngineType:     ref.EngineType,
+			Exists:         true,
+			CurrentVersion: ref.VersionHint,
+		}, nil
+	}
+
+	// Pass 0 to inspect the latest authoritative version in OpenBao KV v2.
+	resolved, err := prov.ResolveSecret(ctx, ref.SecretURI.String(), 0)
+	if err != nil {
+		if apperror.HasCode(err, apperror.CodeNotFound) {
+			return &VerifySecretRefResult{
+				SecretRefID:    ref.ID,
+				ProviderType:   ref.ProviderType,
+				EngineType:     ref.EngineType,
+				Exists:         false,
+				CurrentVersion: 0,
+			}, nil
+		}
+		return nil, err
+	}
+
+	return &VerifySecretRefResult{
+		SecretRefID:    ref.ID,
+		ProviderType:   ref.ProviderType,
+		EngineType:     ref.EngineType,
+		Exists:         true,
+		CurrentVersion: resolved.Version,
+	}, nil
+}
+
+// ListSecretLeases returns dynamic credential leases in the project filtered by optional criteria.
+func (s *Service) ListSecretLeases(
+	ctx context.Context,
+	actor access.Actor,
+	projectID uuid.UUID,
+	filter LeaseListFilter,
+) ([]*SecretLease, error) {
+	scope := access.NewProjectScope(actor.OrganizationID, projectID)
+	if filter.EnvironmentID != nil {
+		scope = access.NewEnvironmentScope(actor.OrganizationID, projectID, *filter.EnvironmentID)
+	}
+	if err := s.authorizer.Require(ctx, actor, access.VerbAccessRead, scope); err != nil {
+		return nil, err
+	}
+
+	if s.leaseRepo == nil {
+		return []*SecretLease{}, nil
+	}
+
+	leases, err := s.leaseRepo.ListLeases(ctx, actor.OrganizationID, projectID, filter)
+	if err != nil {
+		return nil, err
+	}
+	if leases == nil {
+		leases = []*SecretLease{}
+	}
+	return leases, nil
+}
+
 // ResolveSecretRef enforces the strict secretref.resolve permission, fetches the ephemeral value
-// from SecretProvider, and records an audit entry without ever persisting or logging the secret value.
+// from SecretProvider pinned to VersionHint, and records an audit entry without ever persisting or logging the secret value.
 func (s *Service) ResolveSecretRef(
 	ctx context.Context,
 	actor access.Actor,
@@ -207,7 +333,18 @@ func (s *Service) ResolveSecretRef(
 		return nil, err
 	}
 
-	resolved, err := s.provider.ResolveSecret(ctx, ref.SecretURI.String(), ref.VersionHint)
+	if ref.EngineType == EngineDatabaseDynamic {
+		return nil, apperror.Validation("dynamic database secret refs must be accessed via temporary access credentials", map[string]string{
+			"engine_type": "DATABASE_DYNAMIC does not support static KV resolution",
+		})
+	}
+
+	prov, err := s.providerFor(ref.ProviderType)
+	if err != nil {
+		return nil, err
+	}
+
+	resolved, err := prov.ResolveSecret(ctx, ref.SecretURI.String(), ref.VersionHint)
 	if err != nil {
 		return nil, err
 	}
@@ -223,12 +360,12 @@ func (s *Service) ResolveSecretRef(
 				TargetID:       targetID,
 				EnvironmentID:  &ref.EnvironmentID,
 				IPAddress:      actor.ClientIP,
-				Metadata: map[string]any{
+				Metadata: redact.SanitizeMap(map[string]any{
 					"secret_ref_id":    ref.ID.String(),
 					"ref_key":          ref.RefKey,
 					"provider_type":    string(ref.ProviderType),
 					"resolved_version": resolved.Version,
-				},
+				}),
 			})
 			return err
 		})
@@ -276,7 +413,18 @@ func (s *Service) ExecuteRotation(
 		}
 	}
 
-	newVersion, err := s.provider.RotateSecret(ctx, ref.SecretURI.String(), map[string]string{
+	if ref.EngineType == EngineDatabaseDynamic {
+		return nil, apperror.Validation("dynamic database secret refs issue ephemeral per-lease credentials and cannot be statically rotated", map[string]string{
+			"engine_type": "DATABASE_DYNAMIC does not support KV rotation",
+		})
+	}
+
+	prov, err := s.providerFor(ref.ProviderType)
+	if err != nil {
+		return nil, err
+	}
+
+	newVersion, err := prov.RotateSecret(ctx, ref.SecretURI.String(), map[string]string{
 		"current_version": strconv.Itoa(ref.VersionHint),
 	})
 	if err != nil {
@@ -303,6 +451,7 @@ func (s *Service) ExecuteRotation(
 			meta := map[string]any{
 				"secret_ref_id":    ref.ID.String(),
 				"ref_key":          ref.RefKey,
+				"provider_type":    string(ref.ProviderType),
 				"previous_version": ref.VersionHint,
 				"new_version":      newVersion,
 			}
@@ -318,7 +467,7 @@ func (s *Service) ExecuteRotation(
 				TargetID:       targetID,
 				EnvironmentID:  &ref.EnvironmentID,
 				IPAddress:      actor.ClientIP,
-				Metadata:       meta,
+				Metadata:       redact.SanitizeMap(meta),
 			})
 			if err != nil {
 				return err
