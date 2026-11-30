@@ -55,8 +55,9 @@ const (
 	EventAccessGranted   = "access.granted"
 	EventAccessApproved  = "access.approved"
 	EventAccessRejected  = "access.rejected"
-	EventAccessRevoked   = "access.revoked"
-	EventAccessExpired   = "access.expired"
+	EventAccessRevoked    = "access.revoked"
+	EventAccessExpired    = "access.expired"
+	EventAccessBreakGlass = "access.break_glass"
 )
 
 const DefaultMaxAttempts = 5

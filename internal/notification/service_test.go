@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -206,5 +207,32 @@ func TestSMTPSender_DeliversToMailpitWhenConfigured(t *testing.T) {
 
 	if err := sender.Send(context.Background(), msg); err != nil {
 		t.Fatalf("SMTPSender.Send to %s:1025 failed: %v", smtpHost, err)
+	}
+}
+
+func TestSummarizeEvent_BreakGlassCriticalAlert(t *testing.T) {
+	projID := uuid.Must(uuid.NewV7())
+	ev, err := NewOutboxEvent(uuid.Must(uuid.NewV7()), &projID, nil, EventAccessBreakGlass, map[string]any{
+		"access_request_id":  uuid.Must(uuid.NewV7()).String(),
+		"incident_ticket_id": "INC-2026-0911",
+		"requested_role":     "VIEWER",
+		"severity":           "CRITICAL",
+	})
+	if err != nil {
+		t.Fatalf("NewOutboxEvent: %v", err)
+	}
+
+	summary := summarizeEvent(ev)
+	if summary.Severity != SeverityCritical {
+		t.Fatalf("expected SeverityCritical, got %s", summary.Severity)
+	}
+	if !strings.Contains(summary.Title, "INC-2026-0911") || !strings.Contains(summary.Message, "INC-2026-0911") {
+		t.Fatalf("expected incident ticket in title/message, got title=%q msg=%q", summary.Title, summary.Message)
+	}
+	if !strings.Contains(summary.LinkURL, "/projects/"+projID.String()+"/access") {
+		t.Fatalf("unexpected LinkURL: %q", summary.LinkURL)
+	}
+	if !isRequesterEmailEvent(EventAccessBreakGlass) {
+		t.Fatal("expected EventAccessBreakGlass to trigger email notification")
 	}
 }

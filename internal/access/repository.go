@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/google/uuid"
 )
 
@@ -18,8 +19,10 @@ type AccessRepository interface {
 }
 
 type ListAccessRequestsFilter struct {
-	EnvironmentID *uuid.UUID
-	Status        *AccessRequestStatus
+	EnvironmentID      *uuid.UUID
+	Status             *AccessRequestStatus
+	PostIncidentStatus *PostIncidentStatus
+	BreakGlassOnly     bool
 }
 
 // AccessRequestRepository persists and queries time-boxed temporary access requests.
@@ -53,4 +56,10 @@ type DynamicLeaseStore interface {
 	ListLeasesNeedingRevocation(ctx context.Context, now time.Time, limit int) ([]*SecretLeaseRecord, error)
 	MarkSecretLeaseRevoked(ctx context.Context, leaseID uuid.UUID, finalStatus string, revokedAt time.Time) error
 	MarkSecretLeaseRevocationFailed(ctx context.Context, leaseID uuid.UUID, errMsg string) error
+}
+
+// BreakGlassRepository provides rate-limit and audit-window queries for Break-Glass governance.
+type BreakGlassRepository interface {
+	CountRecentBreakGlassByUser(ctx context.Context, orgID, userID uuid.UUID, since time.Time) (int, error)
+	ListAuditEntriesInWindow(ctx context.Context, orgID, actorUserID uuid.UUID, from, to time.Time) ([]*audit.AuditEntry, error)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/google/uuid"
@@ -37,9 +38,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/projects/{projectID}/access-requests", h.HandleListAccessRequests)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests", h.HandleRequestAccess)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/break-glass", h.HandleTriggerBreakGlass)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/review", h.HandleReviewAccess)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/revoke", h.HandleRevokeAccess)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/credentials", h.HandleIssueDynamicCredentials)
+	mux.HandleFunc("GET /api/v1/projects/{projectID}/access-requests/{reqID}/audit-window", h.HandleGetBreakGlassAuditWindow)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/access-requests/{reqID}/post-incident-review", h.HandleSubmitPostIncidentReview)
 }
 
 func (h *Handler) ListBindings(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +292,19 @@ func (h *Handler) HandleListAccessRequests(w http.ResponseWriter, r *http.Reques
 		}
 		filter.Status = &st
 	}
+	if rawPostStatus := r.URL.Query().Get("post_incident_status"); rawPostStatus != "" {
+		pst := PostIncidentStatus(rawPostStatus)
+		if !IsValidPostIncidentStatus(pst) {
+			httputil.WriteProblem(w, r, apperror.Validation("invalid post_incident_status query parameter", map[string]string{
+				"post_incident_status": "must be NOT_REQUIRED, PENDING_REVIEW, REVIEWED, or FLAGGED",
+			}))
+			return
+		}
+		filter.PostIncidentStatus = &pst
+	}
+	if r.URL.Query().Get("is_break_glass") == "true" {
+		filter.BreakGlassOnly = true
+	}
 
 	requests, err := h.svc.ListAccessRequests(r.Context(), actor, projectID, filter)
 	if err != nil {
@@ -412,6 +429,90 @@ func (h *Handler) HandleIssueDynamicCredentials(w http.ResponseWriter, r *http.R
 	}
 
 	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*EphemeralCredentialsDTO]{Data: creds})
+}
+
+func (h *Handler) HandleTriggerBreakGlass(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, err := uuid.Parse(r.PathValue("projectID"))
+	if err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("invalid project id", map[string]string{
+			"projectID": "must be a valid UUID",
+		}))
+		return
+	}
+
+	var cmd BreakGlassAccessCmd
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("malformed JSON body", map[string]string{
+			"body": "could not decode request body",
+		}))
+		return
+	}
+
+	req, err := h.svc.TriggerBreakGlassAccess(r.Context(), actor, projectID, cmd)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusCreated, httputil.Envelope[*AccessRequest]{Data: req})
+}
+
+func (h *Handler) HandleGetBreakGlassAuditWindow(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, reqID, err := parseProjectAndAccessRequestID(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	entries, err := h.svc.GetBreakGlassAuditWindow(r.Context(), actor, projectID, reqID)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[[]*audit.AuditEntry]{Data: entries})
+}
+
+func (h *Handler) HandleSubmitPostIncidentReview(w http.ResponseWriter, r *http.Request) {
+	actor, err := h.resolveActor(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	projectID, reqID, err := parseProjectAndAccessRequestID(r)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	var cmd PostIncidentReviewCmd
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		httputil.WriteProblem(w, r, apperror.Validation("malformed JSON body", map[string]string{
+			"body": "could not decode request body",
+		}))
+		return
+	}
+
+	req, err := h.svc.SubmitPostIncidentReview(r.Context(), actor, projectID, reqID, cmd.Status, cmd.Notes)
+	if err != nil {
+		httputil.WriteProblem(w, r, err)
+		return
+	}
+
+	httputil.WriteJSON(w, http.StatusOK, httputil.Envelope[*AccessRequest]{Data: req})
 }
 
 func parseProjectAndAccessRequestID(r *http.Request) (uuid.UUID, uuid.UUID, error) {

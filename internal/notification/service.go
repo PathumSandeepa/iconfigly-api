@@ -494,6 +494,17 @@ func summarizeEvent(ev *OutboxEvent) renderedEventSummary {
 	case EventAccessExpired:
 		res.Title = "Temporary Access Expired"
 		res.Message = "A temporary access lease expired and its role binding was removed."
+	case EventAccessBreakGlass:
+		ticket, _ := ev.Payload["incident_ticket_id"].(string)
+		role, _ := ev.Payload["requested_role"].(string)
+		res.Severity = SeverityCritical
+		if ticket != "" {
+			res.Title = fmt.Sprintf("CRITICAL: Break-Glass Access Activated (%s)", ticket)
+			res.Message = fmt.Sprintf("Emergency break-glass %s access was activated for incident %s and requires post-incident review.", role, ticket)
+		} else {
+			res.Title = "CRITICAL: Break-Glass Access Activated"
+			res.Message = "Emergency break-glass access was activated and requires post-incident review."
+		}
 	}
 
 	if rawRisk, ok := ev.Payload["risk_level"].(string); ok && rawRisk != "" {
@@ -549,7 +560,7 @@ func summarizeEvent(ev *OutboxEvent) renderedEventSummary {
 func isRequesterEmailEvent(eventType string) bool {
 	switch eventType {
 	case EventChangeApproved, EventChangeRejected, EventChangeApplied, EventChangeRolledBack,
-		EventAccessGranted, EventAccessApproved, EventAccessRejected, EventAccessRevoked, EventAccessExpired:
+		EventAccessGranted, EventAccessApproved, EventAccessRejected, EventAccessRevoked, EventAccessExpired, EventAccessBreakGlass:
 		return true
 	default:
 		return false
