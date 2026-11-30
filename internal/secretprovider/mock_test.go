@@ -60,7 +60,7 @@ func TestMockProviderResolveAndRotateDeterminism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve v1 again: %v", err)
 	}
-	if res1.Value != res1Again.Value || res1.Version != 1 {
+	if res1.Value.Expose() != res1Again.Value.Expose() || res1.Version != 1 {
 		t.Fatalf("expected deterministic v1 secret, got %+v vs %+v", res1, res1Again)
 	}
 
@@ -76,7 +76,7 @@ func TestMockProviderResolveAndRotateDeterminism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve after rotation: %v", err)
 	}
-	if res2.Version != 2 || res2.Value == res1.Value {
+	if res2.Version != 2 || res2.Value.Expose() == res1.Value.Expose() {
 		t.Fatalf("expected resolved secret version 2 with new value, got %+v", res2)
 	}
 }
@@ -121,7 +121,7 @@ func TestMockProviderDynamicLeaseLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue dynamic lease: %v", err)
 	}
-	if lease.LeaseID == "" || lease.Username == "" || lease.Password == "" || !lease.ExpiresAt.After(time.Now().UTC()) {
+	if lease.LeaseID == "" || lease.Username == "" || lease.Password.IsEmpty() || !lease.ExpiresAt.After(time.Now().UTC()) {
 		t.Fatalf("unexpected lease: %+v", lease)
 	}
 
