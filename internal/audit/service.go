@@ -7,6 +7,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 	"github.com/google/uuid"
 )
 
@@ -70,10 +71,7 @@ func (s *Service) Record(ctx context.Context, cmd RecordCmd) (*AuditEntry, error
 		}
 	}
 
-	meta := cmd.Metadata
-	if meta == nil {
-		meta = map[string]any{}
-	}
+	meta := redact.SanitizeMap(cmd.Metadata)
 
 	entry := &AuditEntry{
 		OrganizationID: cmd.OrganizationID,

@@ -11,6 +11,7 @@ import (
 
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -464,5 +465,72 @@ func TestAuditLogIntegrationRollback(t *testing.T) {
 	}
 	if res.TotalCount != 0 {
 		t.Fatalf("expected 0 entries after rollback, got %d", res.TotalCount)
+	}
+}
+
+func TestServiceRecordSanitizesSensitiveMetadata(t *testing.T) {
+	_, txManager, orgID := setupIntegrationDB(t)
+	repo := NewPostgresRepository(txManager)
+	svc := NewService(repo, txManager)
+	ctx := context.Background()
+
+	targetID := uuid.Must(uuid.NewV7())
+	raw := map[string]any{
+		"resource_slug": "payments-db",
+		"password":      "raw-db-password",
+		"wrapped":       redact.NewSecretString("wrapped-openbao-secret"),
+		"nested": map[string]any{
+			"access_token": "tok-abc-123",
+			"version":      2,
+		},
+	}
+
+	entry, err := svc.Record(ctx, RecordCmd{
+		OrganizationID: orgID,
+		Action:         "secret_ref.rotated",
+		TargetType:     TargetTypeResource,
+		TargetID:       targetID,
+		Metadata:       raw,
+	})
+	if err != nil {
+		t.Fatalf("record audit entry: %v", err)
+	}
+
+	if entry.Metadata["resource_slug"] != "payments-db" {
+		t.Fatalf("expected benign key preserved, got %v", entry.Metadata["resource_slug"])
+	}
+	if entry.Metadata["password"] != redact.RedactedPlaceholder {
+		t.Fatalf("expected password redacted, got %v", entry.Metadata["password"])
+	}
+	if entry.Metadata["wrapped"] != redact.RedactedPlaceholder {
+		t.Fatalf("expected wrapped SecretString redacted, got %v", entry.Metadata["wrapped"])
+	}
+	nested := entry.Metadata["nested"].(map[string]any)
+	if nested["access_token"] != redact.RedactedPlaceholder {
+		t.Fatalf("expected nested access_token redacted, got %v", nested["access_token"])
+	}
+	if nested["version"] != 2 {
+		t.Fatalf("expected nested version preserved, got %v", nested["version"])
+	}
+
+	// Verify persisted row in PostgreSQL contains redacted values and not raw secrets.
+	page, err := svc.QueryAuditLogs(ctx, QueryFilter{OrganizationID: orgID, Limit: 10})
+	if err != nil {
+		t.Fatalf("query audit logs: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("expected 1 persisted audit item, got %d", len(page.Items))
+	}
+	persisted := page.Items[0]
+	if persisted.Metadata["password"] != redact.RedactedPlaceholder || persisted.Metadata["wrapped"] != redact.RedactedPlaceholder {
+		t.Fatalf("expected persisted metadata redacted, got %#v", persisted.Metadata)
+	}
+
+	res, err := svc.VerifyHashChain(ctx, orgID)
+	if err != nil {
+		t.Fatalf("verify hash chain: %v", err)
+	}
+	if !res.Valid || res.TotalCount != 1 {
+		t.Fatalf("expected valid 1-entry hash chain, got %+v", res)
 	}
 }
