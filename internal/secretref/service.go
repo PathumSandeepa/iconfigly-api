@@ -242,7 +242,7 @@ func (s *Service) ResolveSecretRef(
 		RefKey:          ref.RefKey,
 		ProviderType:    ref.ProviderType,
 		SecretURI:       ref.SecretURI.String(),
-		Value:           resolved.Value,
+		Value:           resolved.Value.Expose(),
 		Version:         resolved.Version,
 		LeaseTTLSeconds: resolved.LeaseTTLSeconds,
 	}, nil
