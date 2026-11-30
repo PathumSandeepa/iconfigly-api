@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
 	"github.com/google/uuid"
@@ -325,19 +326,27 @@ func (r *postgresRepository) CreateRequest(ctx context.Context, req *AccessReque
 		req.UpdatedAt = now
 	}
 
+	if req.PostIncidentStatus == "" {
+		req.PostIncidentStatus = PostIncidentNotRequired
+	}
+
 	query := `
 		INSERT INTO access_requests (
 			id, organization_id, project_id, environment_id, requester_user_id,
 			scope_type, scope_id, requested_role, duration_minutes, reason,
 			status, reviewed_by, review_comment, reviewed_at,
-			role_binding_id, secret_lease_id, expires_at, revoked_at,
-			created_at, updated_at
+			role_binding_id, secret_lease_id,
+			is_break_glass, incident_ticket_id, post_incident_status,
+			post_incident_notes, post_incident_reviewed_by, post_incident_reviewed_at,
+			expires_at, revoked_at, created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9, $10,
 			$11, $12, $13, $14,
-			$15, $16, $17, $18,
-			$19, $20
+			$15, $16,
+			$17, $18, $19,
+			$20, $21, $22,
+			$23, $24, $25, $26
 		)
 	`
 
@@ -345,8 +354,10 @@ func (r *postgresRepository) CreateRequest(ctx context.Context, req *AccessReque
 		req.ID, req.OrganizationID, req.ProjectID, req.EnvironmentID, req.RequesterUserID,
 		string(req.ScopeType), req.ScopeID, string(req.RequestedRole), req.DurationMinutes, req.Reason,
 		string(req.Status), req.ReviewedBy, req.ReviewComment, req.ReviewedAt,
-		req.RoleBindingID, req.SecretLeaseID, req.ExpiresAt, req.RevokedAt,
-		req.CreatedAt, req.UpdatedAt,
+		req.RoleBindingID, req.SecretLeaseID,
+		req.IsBreakGlass, req.IncidentTicketID, string(req.PostIncidentStatus),
+		req.PostIncidentNotes, req.PostIncidentReviewedBy, req.PostIncidentReviewedAt,
+		req.ExpiresAt, req.RevokedAt, req.CreatedAt, req.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert access request: %w", err)
@@ -395,6 +406,14 @@ func (r *postgresRepository) ListRequestsByProject(
 		args = append(args, string(*filter.Status))
 		argIdx++
 	}
+	if filter.PostIncidentStatus != nil {
+		query += fmt.Sprintf(" AND post_incident_status = $%d", argIdx)
+		args = append(args, string(*filter.PostIncidentStatus))
+		argIdx++
+	}
+	if filter.BreakGlassOnly {
+		query += " AND is_break_glass = TRUE"
+	}
 
 	query += " ORDER BY created_at DESC"
 
@@ -422,6 +441,9 @@ func (r *postgresRepository) ListRequestsByProject(
 func (r *postgresRepository) UpdateRequest(ctx context.Context, req *AccessRequest) error {
 	conn := r.txManager.Conn(ctx)
 	req.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	if req.PostIncidentStatus == "" {
+		req.PostIncidentStatus = PostIncidentNotRequired
+	}
 
 	query := `
 		UPDATE access_requests
@@ -431,9 +453,13 @@ func (r *postgresRepository) UpdateRequest(ctx context.Context, req *AccessReque
 		    reviewed_at = $6,
 		    role_binding_id = $7,
 		    secret_lease_id = $8,
-		    expires_at = $9,
-		    revoked_at = $10,
-		    updated_at = $11
+		    post_incident_status = $9,
+		    post_incident_notes = $10,
+		    post_incident_reviewed_by = $11,
+		    post_incident_reviewed_at = $12,
+		    expires_at = $13,
+		    revoked_at = $14,
+		    updated_at = $15
 		WHERE organization_id = $1 AND id = $2
 	`
 	tag, err := conn.Exec(ctx, query,
@@ -445,6 +471,10 @@ func (r *postgresRepository) UpdateRequest(ctx context.Context, req *AccessReque
 		req.ReviewedAt,
 		req.RoleBindingID,
 		req.SecretLeaseID,
+		string(req.PostIncidentStatus),
+		req.PostIncidentNotes,
+		req.PostIncidentReviewedBy,
+		req.PostIncidentReviewedAt,
 		req.ExpiresAt,
 		req.RevokedAt,
 		req.UpdatedAt,
@@ -497,21 +527,25 @@ const accessRequestSelectCols = `
 	SELECT id, organization_id, project_id, environment_id, requester_user_id,
 	       scope_type, scope_id, requested_role, duration_minutes, reason,
 	       status, reviewed_by, review_comment, reviewed_at,
-	       role_binding_id, secret_lease_id, expires_at, revoked_at,
-	       created_at, updated_at
+	       role_binding_id, secret_lease_id,
+	       is_break_glass, incident_ticket_id, post_incident_status,
+	       post_incident_notes, post_incident_reviewed_by, post_incident_reviewed_at,
+	       expires_at, revoked_at, created_at, updated_at
 	FROM access_requests
 `
 
 func scanAccessRequest(scanner pgx.Row) (*AccessRequest, error) {
 	var req AccessRequest
-	var rawScopeType, rawRole, rawStatus string
+	var rawScopeType, rawRole, rawStatus, rawPostStatus string
 
 	err := scanner.Scan(
 		&req.ID, &req.OrganizationID, &req.ProjectID, &req.EnvironmentID, &req.RequesterUserID,
 		&rawScopeType, &req.ScopeID, &rawRole, &req.DurationMinutes, &req.Reason,
 		&rawStatus, &req.ReviewedBy, &req.ReviewComment, &req.ReviewedAt,
-		&req.RoleBindingID, &req.SecretLeaseID, &req.ExpiresAt, &req.RevokedAt,
-		&req.CreatedAt, &req.UpdatedAt,
+		&req.RoleBindingID, &req.SecretLeaseID,
+		&req.IsBreakGlass, &req.IncidentTicketID, &rawPostStatus,
+		&req.PostIncidentNotes, &req.PostIncidentReviewedBy, &req.PostIncidentReviewedAt,
+		&req.ExpiresAt, &req.RevokedAt, &req.CreatedAt, &req.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -520,6 +554,7 @@ func scanAccessRequest(scanner pgx.Row) (*AccessRequest, error) {
 	req.ScopeType = ScopeType(rawScopeType)
 	req.RequestedRole = RoleName(rawRole)
 	req.Status = AccessRequestStatus(rawStatus)
+	req.PostIncidentStatus = PostIncidentStatus(rawPostStatus)
 	return &req, nil
 }
 
@@ -793,4 +828,83 @@ func querySecretLeaseRecords(ctx context.Context, conn database.DBTX, query stri
 		return nil, fmt.Errorf("iterate secret lease records: %w", err)
 	}
 	return leases, nil
+}
+
+// NewPostgresBreakGlassRepository creates a PostgreSQL-backed BreakGlassRepository.
+func NewPostgresBreakGlassRepository(txManager *database.TxManager) BreakGlassRepository {
+	return &postgresRepository{txManager: txManager}
+}
+
+func (r *postgresRepository) CountRecentBreakGlassByUser(ctx context.Context, orgID, userID uuid.UUID, since time.Time) (int, error) {
+	conn := r.txManager.Conn(ctx)
+	var count int
+	if err := conn.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM access_requests
+		WHERE organization_id = $1
+		  AND requester_user_id = $2
+		  AND is_break_glass = TRUE
+		  AND created_at >= $3
+	`, orgID, userID, since.UTC()).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count recent break-glass requests: %w", err)
+	}
+	return count, nil
+}
+
+func (r *postgresRepository) ListAuditEntriesInWindow(
+	ctx context.Context,
+	orgID, actorUserID uuid.UUID,
+	from, to time.Time,
+) ([]*audit.AuditEntry, error) {
+	conn := r.txManager.Conn(ctx)
+	rows, err := conn.Query(ctx, `
+		SELECT id, organization_id, actor_user_id, actor_type,
+		       action, target_type, target_id, environment_id,
+		       metadata, ip_address, prev_hash, entry_hash, created_at
+		FROM audit_logs
+		WHERE organization_id = $1
+		  AND actor_user_id = $2
+		  AND created_at >= $3
+		  AND created_at <= $4
+		ORDER BY created_at ASC, id ASC
+	`, orgID, actorUserID, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("list break-glass audit window: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []*audit.AuditEntry
+	for rows.Next() {
+		var entry audit.AuditEntry
+		var metaBytes []byte
+		if err := rows.Scan(
+			&entry.ID,
+			&entry.OrganizationID,
+			&entry.ActorUserID,
+			&entry.ActorType,
+			&entry.Action,
+			&entry.TargetType,
+			&entry.TargetID,
+			&entry.EnvironmentID,
+			&metaBytes,
+			&entry.IPAddress,
+			&entry.PrevHash,
+			&entry.EntryHash,
+			&entry.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan break-glass audit entry: %w", err)
+		}
+		if len(metaBytes) > 0 {
+			_ = json.Unmarshal(metaBytes, &entry.Metadata)
+		}
+		if entry.Metadata == nil {
+			entry.Metadata = map[string]any{}
+		}
+		entries = append(entries, &entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate break-glass audit entries: %w", err)
+	}
+
+	return entries, nil
 }

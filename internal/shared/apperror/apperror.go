@@ -88,6 +88,14 @@ func SeparationOfDuties(detail string) *Error {
 	}
 }
 
+func RateLimited(detail string) *Error {
+	return &Error{
+		Code:   CodeRateLimited,
+		Title:  "Rate limit exceeded",
+		Detail: detail,
+	}
+}
+
 func Internal(cause error) *Error {
 	return &Error{
 		Code:   CodeInternal,

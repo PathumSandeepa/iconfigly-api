@@ -33,14 +33,16 @@ type providerRouter interface {
 }
 
 type Service struct {
-	repo           AccessRepository
-	reqRepo        AccessRequestRepository
-	leaseStore     DynamicLeaseStore
-	secretProvider secretprovider.SecretProvider
-	authorizer     *Authorizer
-	auditSvc       *audit.Service
-	outbox         OutboxEnqueuer
-	txManager      *database.TxManager
+	repo                 AccessRepository
+	reqRepo              AccessRequestRepository
+	leaseStore           DynamicLeaseStore
+	breakGlassRepo       BreakGlassRepository
+	breakGlassMaxMinutes int
+	secretProvider       secretprovider.SecretProvider
+	authorizer           *Authorizer
+	auditSvc             *audit.Service
+	outbox               OutboxEnqueuer
+	txManager            *database.TxManager
 }
 
 func NewService(
@@ -50,10 +52,11 @@ func NewService(
 	txManager *database.TxManager,
 ) *Service {
 	return &Service{
-		repo:       repo,
-		authorizer: authorizer,
-		auditSvc:   auditSvc,
-		txManager:  txManager,
+		repo:                 repo,
+		breakGlassMaxMinutes: defaultBreakGlassMaxMinutes,
+		authorizer:           authorizer,
+		auditSvc:             auditSvc,
+		txManager:            txManager,
 	}
 }
 
@@ -70,15 +73,32 @@ func NewServiceWithTemporaryAccess(
 	if ls, ok := reqRepo.(DynamicLeaseStore); ok {
 		store = ls
 	}
-	return &Service{
-		repo:       repo,
-		reqRepo:    reqRepo,
-		leaseStore: store,
-		authorizer: authorizer,
-		auditSvc:   auditSvc,
-		outbox:     outbox,
-		txManager:  txManager,
+	var bgRepo BreakGlassRepository
+	if bg, ok := reqRepo.(BreakGlassRepository); ok {
+		bgRepo = bg
 	}
+	return &Service{
+		repo:                 repo,
+		reqRepo:              reqRepo,
+		leaseStore:           store,
+		breakGlassRepo:       bgRepo,
+		breakGlassMaxMinutes: defaultBreakGlassMaxMinutes,
+		authorizer:           authorizer,
+		auditSvc:             auditSvc,
+		outbox:               outbox,
+		txManager:            txManager,
+	}
+}
+
+// WithBreakGlass configures the BreakGlassRepository and max Break-Glass lease duration cap.
+func (s *Service) WithBreakGlass(repo BreakGlassRepository, maxMinutes int) *Service {
+	if repo != nil {
+		s.breakGlassRepo = repo
+	}
+	if maxMinutes > 0 && maxMinutes <= defaultBreakGlassMaxMinutes {
+		s.breakGlassMaxMinutes = maxMinutes
+	}
+	return s
 }
 
 // WithDynamicLeases attaches a SecretProvider (or ProviderRegistry) and DynamicLeaseStore
@@ -958,6 +978,11 @@ func (s *Service) enqueueAccessOutbox(
 	if req.ExpiresAt != nil {
 		payload["expires_at"] = req.ExpiresAt.Format(time.RFC3339)
 	}
+	if req.IsBreakGlass {
+		payload["is_break_glass"] = true
+		payload["incident_ticket_id"] = req.IncidentTicketID
+		payload["severity"] = "CRITICAL"
+	}
 
 	return s.outbox.Enqueue(txCtx, OutboxEventInput{
 		OrganizationID: req.OrganizationID,
@@ -966,4 +991,229 @@ func (s *Service) enqueueAccessOutbox(
 		EventType:      eventType,
 		Payload:        payload,
 	})
+}
+
+// TriggerBreakGlassAccess activates an audited, strictly time-capped (<= 60m) emergency access lease,
+// rate-limited to 2 activations per user per 24h, firing a CRITICAL alert and queuing post-incident review.
+func (s *Service) TriggerBreakGlassAccess(
+	ctx context.Context,
+	actor Actor,
+	projectID uuid.UUID,
+	cmd BreakGlassAccessCmd,
+) (*AccessRequest, error) {
+	if s.reqRepo == nil {
+		return nil, apperror.Internal(fmt.Errorf("access request repository not configured"))
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	req, err := NewBreakGlassAccessRequest(
+		actor.OrganizationID,
+		projectID,
+		cmd.EnvironmentID,
+		actor.UserID,
+		cmd.ScopeType,
+		cmd.ScopeID,
+		cmd.RequestedRole,
+		cmd.DurationMinutes,
+		s.breakGlassMaxMinutes,
+		cmd.IncidentTicketID,
+		cmd.Reason,
+		now,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	targetScope := scopeForAccessRequest(req)
+	if err := s.authorizer.Require(ctx, actor, VerbAccessBreakGlass, targetScope); err != nil {
+		return nil, err
+	}
+
+	if s.breakGlassRepo != nil {
+		recentCount, err := s.breakGlassRepo.CountRecentBreakGlassByUser(ctx, actor.OrganizationID, actor.UserID, now.Add(-24*time.Hour))
+		if err != nil {
+			return nil, err
+		}
+		if recentCount >= maxBreakGlassPer24Hours {
+			return nil, apperror.RateLimited("break-glass emergency access is limited to 2 activations per 24 hours")
+		}
+	}
+
+	err = s.txManager.WithTx(ctx, func(txCtx context.Context) error {
+		binding := &RoleBinding{
+			ID:             uuid.Must(uuid.NewV7()),
+			OrganizationID: req.OrganizationID,
+			SubjectType:    SubjectUser,
+			SubjectID:      req.RequesterUserID,
+			RoleName:       req.RequestedRole,
+			ScopeType:      req.ScopeType,
+			ScopeID:        req.ScopeID,
+			GrantedBy:      &actor.UserID,
+			ExpiresAt:      req.ExpiresAt,
+			CreatedAt:      now,
+		}
+		if err := s.repo.Create(txCtx, binding); err != nil {
+			return err
+		}
+
+		req.RoleBindingID = &binding.ID
+		if err := s.reqRepo.CreateRequest(txCtx, req); err != nil {
+			return err
+		}
+
+		if s.auditSvc != nil {
+			if _, err := s.auditSvc.Record(txCtx, audit.RecordCmd{
+				OrganizationID: actor.OrganizationID,
+				ActorUserID:    &actor.UserID,
+				Action:         "access.break_glass_activated",
+				TargetType:     auditTargetTypeForScope(req.ScopeType),
+				TargetID:       req.ScopeID,
+				EnvironmentID:  &req.EnvironmentID,
+				IPAddress:      actor.ClientIP,
+				Metadata: redact.SanitizeMap(map[string]any{
+					"access_request_id":  req.ID.String(),
+					"role_binding_id":    binding.ID.String(),
+					"incident_ticket_id": req.IncidentTicketID,
+					"requested_role":     string(req.RequestedRole),
+					"duration_minutes":   req.DurationMinutes,
+					"expires_at":         req.ExpiresAt.Format(time.RFC3339),
+				}),
+			}); err != nil {
+				return err
+			}
+		}
+
+		return s.enqueueAccessOutbox(txCtx, req, "access.break_glass", &actor.UserID)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// GetBreakGlassAuditWindow returns all audit_logs actions performed by the requester during a Break-Glass window.
+func (s *Service) GetBreakGlassAuditWindow(
+	ctx context.Context,
+	actor Actor,
+	projectID, reqID uuid.UUID,
+) ([]*audit.AuditEntry, error) {
+	if s.reqRepo == nil || s.breakGlassRepo == nil {
+		return nil, apperror.Internal(fmt.Errorf("break-glass repository not configured"))
+	}
+
+	req, err := s.reqRepo.GetRequestByID(ctx, actor.OrganizationID, projectID, reqID)
+	if err != nil {
+		return nil, err
+	}
+	if !req.IsBreakGlass {
+		return nil, apperror.Validation("audit window is only available for break-glass sessions", map[string]string{
+			"reqID": "is not a break-glass access request",
+		})
+	}
+
+	if err := s.authorizer.Require(ctx, actor, VerbAccessPostIncidentReview, scopeForAccessRequest(req)); err != nil {
+		return nil, err
+	}
+
+	windowEnd := time.Now().UTC().Truncate(time.Microsecond)
+	if req.ExpiresAt != nil && req.ExpiresAt.Before(windowEnd) {
+		windowEnd = *req.ExpiresAt
+	}
+	if req.RevokedAt != nil && req.RevokedAt.Before(windowEnd) {
+		windowEnd = *req.RevokedAt
+	}
+
+	entries, err := s.breakGlassRepo.ListAuditEntriesInWindow(ctx, actor.OrganizationID, req.RequesterUserID, req.CreatedAt, windowEnd)
+	if err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		entries = []*audit.AuditEntry{}
+	}
+	return entries, nil
+}
+
+// SubmitPostIncidentReview records an authorized admin's post-incident review sign-off (REVIEWED or FLAGGED)
+// while enforcing Separation of Duties (reviewer != requester).
+func (s *Service) SubmitPostIncidentReview(
+	ctx context.Context,
+	actor Actor,
+	projectID, reqID uuid.UUID,
+	status PostIncidentStatus,
+	notes string,
+) (*AccessRequest, error) {
+	if s.reqRepo == nil {
+		return nil, apperror.Internal(fmt.Errorf("access request repository not configured"))
+	}
+
+	normalizedStatus := PostIncidentStatus(strings.ToUpper(strings.TrimSpace(string(status))))
+	if normalizedStatus != PostIncidentReviewed && normalizedStatus != PostIncidentFlagged {
+		return nil, apperror.Validation("invalid post-incident review status", map[string]string{
+			"status": "must be REVIEWED or FLAGGED",
+		})
+	}
+	trimmedNotes := strings.TrimSpace(notes)
+	if trimmedNotes == "" {
+		return nil, apperror.Validation("post-incident review notes are required", map[string]string{
+			"notes": "must not be empty",
+		})
+	}
+
+	req, err := s.reqRepo.GetRequestByID(ctx, actor.OrganizationID, projectID, reqID)
+	if err != nil {
+		return nil, err
+	}
+	if !req.IsBreakGlass {
+		return nil, apperror.Validation("post-incident review applies only to break-glass sessions", map[string]string{
+			"reqID": "is not a break-glass access request",
+		})
+	}
+
+	if err := s.authorizer.Require(ctx, actor, VerbAccessPostIncidentReview, scopeForAccessRequest(req)); err != nil {
+		return nil, err
+	}
+	if actor.UserID == req.RequesterUserID {
+		return nil, apperror.SeparationOfDuties("separation of duties prohibits reviewing your own break-glass session")
+	}
+	if req.PostIncidentStatus != PostIncidentPendingReview {
+		return nil, apperror.Conflict("this break-glass session has already been reviewed")
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	err = s.txManager.WithTx(ctx, func(txCtx context.Context) error {
+		req.PostIncidentStatus = normalizedStatus
+		req.PostIncidentNotes = trimmedNotes
+		req.PostIncidentReviewedBy = &actor.UserID
+		req.PostIncidentReviewedAt = &now
+		if err := s.reqRepo.UpdateRequest(txCtx, req); err != nil {
+			return err
+		}
+
+		if s.auditSvc != nil {
+			if _, err := s.auditSvc.Record(txCtx, audit.RecordCmd{
+				OrganizationID: actor.OrganizationID,
+				ActorUserID:    &actor.UserID,
+				Action:         "access.break_glass_reviewed",
+				TargetType:     auditTargetTypeForScope(req.ScopeType),
+				TargetID:       req.ScopeID,
+				EnvironmentID:  &req.EnvironmentID,
+				IPAddress:      actor.ClientIP,
+				Metadata: redact.SanitizeMap(map[string]any{
+					"access_request_id":    req.ID.String(),
+					"incident_ticket_id":   req.IncidentTicketID,
+					"post_incident_status": string(req.PostIncidentStatus),
+					"requester_user_id":    req.RequesterUserID.String(),
+				}),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
 }
