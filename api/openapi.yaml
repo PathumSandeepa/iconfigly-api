@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: Iconfigly API
-  version: 2.0.0
+  version: 3.0.0
   description: |
     Environment-aware Configuration, Secret Reference, Dependency Topology, Change Governance,
-    Blast-Radius Impact Analysis, and Notification Platform API (Phase 1 + Phase 2).
+    Blast-Radius Impact Analysis, Live OpenBao Secret Engine, Ephemeral DB Leases, Break-Glass Access,
+    and Notification Platform API (Phase 1 + Phase 2 + Phase 3).
 servers:
   - url: http://localhost:8080
     description: Local Docker Compose API Server
@@ -22,6 +23,7 @@ tags:
   - name: Secret References
   - name: Change Requests & Governance
   - name: Notifications
+  - name: Integrations
 
 security:
   - SessionCookie: []
@@ -39,11 +41,15 @@ paths:
   /ready:
     get:
       tags: [System]
-      summary: Readiness probe (checks PostgreSQL connectivity)
+      summary: Deep readiness probe (concurrently checks PostgreSQL and OpenBao connectivity)
       security: []
       responses:
         "200":
           description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
         "503":
           $ref: "#/components/responses/ProblemError"
 
@@ -813,6 +819,142 @@ paths:
       responses:
         "200":
           description: Count of notifications marked read
+  /api/v1/projects/{projectID}/secret-refs/{secretRefID}/verify:
+    post:
+      tags: [Secret References]
+      summary: Verify a secret reference in OpenBao without exposing secret values (`catalog.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: secretRefID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Verification metadata (exists, current_version, engine_type)
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "503":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/secret-leases:
+    get:
+      tags: [Secret References]
+      summary: List active and historical dynamic OpenBao database leases in a project (`access.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: active_only
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Project secret leases
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/access-requests/{reqID}/credentials:
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Issue or retrieve ephemeral OpenBao database credentials for an active grant
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: reqID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Ephemeral database credentials and lease metadata
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/access-requests/break-glass:
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Activate time-capped (15-60m) emergency Break-Glass access (`access.break_glass`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+      responses:
+        "201":
+          description: Activated Break-Glass access request with mandatory post-incident review
+        "400":
+          $ref: "#/components/responses/ProblemError"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "429":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/access-requests/{reqID}/audit-window:
+    get:
+      tags: [Access & Temporary Leases]
+      summary: Retrieve requester audit trail during a Break-Glass time window (`access.post_incident_review`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: reqID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Chronological audit entries recorded during the emergency session
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/access-requests/{reqID}/post-incident-review:
+    post:
+      tags: [Access & Temporary Leases]
+      summary: Record post-incident review (`REVIEWED` or `FLAGGED`) enforcing separation of duties (`access.post_incident_review`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: reqID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated Break-Glass request with post-incident review status
+        "400":
+          $ref: "#/components/responses/ProblemError"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "409":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/integrations/status:
+    get:
+      tags: [Integrations]
+      summary: Check live connectivity of OpenBao (`kv_v2`, `database`) and SMTP adapters (`catalog.read`)
+      responses:
+        "200":
+          description: External control-plane integration status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/IntegrationsStatus"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
 
 components:
   securitySchemes:
@@ -898,3 +1040,51 @@ components:
           type: integer
         pending_changes_count:
           type: integer
+    ReadinessResponse:
+      type: object
+      required: [status, database, secret_provider]
+      properties:
+        status:
+          type: string
+        database:
+          type: string
+        secret_provider:
+          type: string
+    IntegrationsStatus:
+      type: object
+      required: [openbao, smtp]
+      properties:
+        openbao:
+          type: object
+          properties:
+            provider:
+              type: string
+            configured:
+              type: boolean
+            address:
+              type: string
+            status:
+              type: string
+            healthy:
+              type: boolean
+            engines:
+              type: array
+              items:
+                type: string
+            enabled_mounts:
+              type: object
+              additionalProperties:
+                type: string
+        smtp:
+          type: object
+          properties:
+            host:
+              type: string
+            port:
+              type: integer
+            from:
+              type: string
+            status:
+              type: string
+            healthy:
+              type: boolean

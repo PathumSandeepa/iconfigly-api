@@ -49,6 +49,10 @@ func run(logger *slog.Logger) error {
 		"env", cfg.Env,
 		"version", version.Current(),
 		"poll_interval", cfg.WorkerPollInterval.String(),
+		"openbao_addr", cfg.OpenBaoAddr,
+		"openbao_configured", !cfg.OpenBaoToken.IsEmpty(),
+		"openbao_timeout_ms", cfg.OpenBaoTimeout.Milliseconds(),
+		"break_glass_max_minutes", cfg.BreakGlassMaxMinutes,
 	)
 
 	var wg sync.WaitGroup

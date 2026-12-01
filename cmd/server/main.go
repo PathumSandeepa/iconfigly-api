@@ -66,7 +66,15 @@ func run(logger *slog.Logger) error {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("iconfigly-api starting", "port", cfg.Port, "env", cfg.Env, "version", version.Current())
+		logger.Info("iconfigly-api starting",
+			"port", cfg.Port,
+			"env", cfg.Env,
+			"version", version.Current(),
+			"openbao_addr", cfg.OpenBaoAddr,
+			"openbao_configured", !cfg.OpenBaoToken.IsEmpty(),
+			"openbao_timeout_ms", cfg.OpenBaoTimeout.Milliseconds(),
+			"break_glass_max_minutes", cfg.BreakGlassMaxMinutes,
+		)
 		serverErr <- rt.HTTPServer.ListenAndServe()
 	}()
 
