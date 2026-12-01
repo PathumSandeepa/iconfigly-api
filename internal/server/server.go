@@ -91,8 +91,28 @@ func NewWorkers(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*work
 func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, strictCipher bool) (*Runtime, error) {
 	mux := http.NewServeMux()
 
+	mockProv := secretprovider.NewMockProvider()
+	providers := []secretprovider.SecretProvider{mockProv}
+	defaultProviderType := mockProv.Name()
+	openBaoConfigured := cfg.OpenBaoAddr != "" && !cfg.OpenBaoToken.IsEmpty()
+	if openBaoConfigured {
+		openBaoProv, err := secretprovider.NewOpenBaoProvider(cfg.OpenBaoAddr, cfg.OpenBaoToken.Expose(), cfg.OpenBaoTimeout)
+		if err != nil {
+			if strictCipher {
+				return nil, err
+			}
+			if logger != nil {
+				logger.Warn("failed to initialize OpenBao provider; falling back to mock provider", slog.String("error", err.Error()))
+			}
+		} else {
+			providers = append(providers, openBaoProv)
+			defaultProviderType = openBaoProv.Name()
+		}
+	}
+	providerRegistry := secretprovider.NewRegistry(defaultProviderType, providers...)
+
 	mux.HandleFunc("GET /health", health.Handler)
-	mux.HandleFunc("GET /ready", health.ReadyHandler(db))
+	mux.HandleFunc("GET /ready", health.ReadyHandler(db, providerRegistry))
 
 	txManager := database.NewTxManager(db)
 
@@ -104,8 +124,12 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 	accessRepo := access.NewPostgresRepository(txManager)
 	accessReqRepo := access.NewPostgresAccessRequestRepository(txManager)
 	accessOutbox := access.NewPostgresOutboxEnqueuer(txManager)
+	dynamicLeaseStore := access.NewPostgresDynamicLeaseStore(txManager)
+	breakGlassRepo := access.NewPostgresBreakGlassRepository(txManager)
 	authorizer := access.NewAuthorizer(accessRepo)
-	accessSvc := access.NewServiceWithTemporaryAccess(accessRepo, accessReqRepo, authorizer, auditSvc, accessOutbox, txManager)
+	accessSvc := access.NewServiceWithTemporaryAccess(accessRepo, accessReqRepo, authorizer, auditSvc, accessOutbox, txManager).
+		WithDynamicLeases(providerRegistry, dynamicLeaseStore).
+		WithBreakGlass(breakGlassRepo, cfg.BreakGlassMaxMinutes)
 	accessHandler := access.NewHandler(accessSvc)
 	accessHandler.RegisterRoutes(mux)
 
@@ -171,9 +195,10 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 	configHandler := configitem.NewHandler(configSvc)
 	configHandler.RegisterRoutes(mux)
 
-	secretProvider := secretprovider.NewMockProvider()
 	secretRefRepo := secretref.NewPostgresRepository(txManager)
-	secretRefSvc := secretref.NewService(secretRefRepo, envRepo, resRepo, svcRepo, secretProvider, authorizer, auditSvc, txManager)
+	secretLeaseRepo := secretref.NewPostgresLeaseRepository(txManager)
+	secretRefSvc := secretref.NewService(secretRefRepo, envRepo, resRepo, svcRepo, providerRegistry, authorizer, auditSvc, txManager).
+		WithLeaseRepository(secretLeaseRepo)
 	secretRefHandler := secretref.NewHandler(secretRefSvc)
 	secretRefHandler.RegisterRoutes(mux)
 
@@ -234,6 +259,9 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 	)
 	notifHandler := notification.NewHandler(notifSvc)
 	notifHandler.RegisterRoutes(mux)
+
+	integrationsHandler := NewIntegrationsHandler(authorizer, providerRegistry, openBaoConfigured, cfg)
+	integrationsHandler.RegisterRoutes(mux)
 
 	outboxWorker := worker.NewOutboxWorker(notifSvc, cfg.WorkerPollInterval, 20, logger)
 	expiryWorker := worker.NewExpiryWorker(accessSvc, 30*time.Second, logger)

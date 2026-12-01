@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 )
 
 const (
@@ -18,23 +20,32 @@ const (
 	defaultSMTPFrom             = "noreply@iconfigly.local"
 	defaultRunEmbeddedWorker    = true
 	defaultWorkerPollIntervalMs = 2000
+	defaultOpenBaoAddr          = "http://localhost:8200"
+	defaultOpenBaoTimeoutMs     = 5000
+	defaultBreakGlassMaxMinutes = 60
+	minBreakGlassMaxMinutes     = 15
+	maxBreakGlassMaxMinutes     = 60
 	developmentEnv              = "development"
 	masterKeyBytes              = 32
 	developmentMasterKeySeed    = "iconfigly-development-master-key"
 )
 
 type Config struct {
-	DatabaseURL        string
-	Port               string
-	Env                string
-	SessionCookieName  string
-	SessionTTLHours    int
-	MasterKeyHex       string
-	SMTPHost           string
-	SMTPPort           int
-	SMTPFrom           string
-	RunEmbeddedWorker  bool
-	WorkerPollInterval time.Duration
+	DatabaseURL          string
+	Port                 string
+	Env                  string
+	SessionCookieName    string
+	SessionTTLHours      int
+	MasterKeyHex         string
+	SMTPHost             string
+	SMTPPort             int
+	SMTPFrom             string
+	RunEmbeddedWorker    bool
+	WorkerPollInterval   time.Duration
+	OpenBaoAddr          string
+	OpenBaoToken         redact.SecretString
+	OpenBaoTimeout       time.Duration
+	BreakGlassMaxMinutes int
 }
 
 func Load() (Config, error) {
@@ -66,23 +77,37 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	workerPollInterval, err := loadWorkerPollInterval()
+	workerPollInterval, err := loadPositiveDurationMs("ICONFIGLY_WORKER_POLL_MS", defaultWorkerPollIntervalMs)
+	if err != nil {
+		return Config{}, err
+	}
+
+	openBaoTimeout, err := loadPositiveDurationMs("ICONFIGLY_OPENBAO_TIMEOUT_MS", defaultOpenBaoTimeoutMs)
+	if err != nil {
+		return Config{}, err
+	}
+
+	breakGlassMaxMinutes, err := loadBreakGlassMaxMinutes()
 	if err != nil {
 		return Config{}, err
 	}
 
 	return Config{
-		DatabaseURL:        databaseURL,
-		Port:               getEnv("PORT", defaultPort),
-		Env:                env,
-		SessionCookieName:  getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
-		SessionTTLHours:    sessionTTLHours,
-		MasterKeyHex:       masterKeyHex,
-		SMTPHost:           getEnv("ICONFIGLY_SMTP_HOST", defaultSMTPHost),
-		SMTPPort:           smtpPort,
-		SMTPFrom:           getEnv("ICONFIGLY_SMTP_FROM", defaultSMTPFrom),
-		RunEmbeddedWorker:  runEmbeddedWorker,
-		WorkerPollInterval: workerPollInterval,
+		DatabaseURL:          databaseURL,
+		Port:                 getEnv("PORT", defaultPort),
+		Env:                  env,
+		SessionCookieName:    getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
+		SessionTTLHours:      sessionTTLHours,
+		MasterKeyHex:         masterKeyHex,
+		SMTPHost:             getEnv("ICONFIGLY_SMTP_HOST", defaultSMTPHost),
+		SMTPPort:             smtpPort,
+		SMTPFrom:             getEnv("ICONFIGLY_SMTP_FROM", defaultSMTPFrom),
+		RunEmbeddedWorker:    runEmbeddedWorker,
+		WorkerPollInterval:   workerPollInterval,
+		OpenBaoAddr:          getEnv("ICONFIGLY_OPENBAO_ADDR", defaultOpenBaoAddr),
+		OpenBaoToken:         redact.NewSecretString(os.Getenv("ICONFIGLY_OPENBAO_TOKEN")),
+		OpenBaoTimeout:       openBaoTimeout,
+		BreakGlassMaxMinutes: breakGlassMaxMinutes,
 	}, nil
 }
 
@@ -162,16 +187,30 @@ func loadRunEmbeddedWorker() (bool, error) {
 	return enabled, nil
 }
 
-func loadWorkerPollInterval() (time.Duration, error) {
-	raw := os.Getenv("ICONFIGLY_WORKER_POLL_MS")
+func loadPositiveDurationMs(envKey string, defaultMs int) (time.Duration, error) {
+	raw := os.Getenv(envKey)
 	if raw == "" {
-		return defaultWorkerPollIntervalMs * time.Millisecond, nil
+		return time.Duration(defaultMs) * time.Millisecond, nil
 	}
 
 	ms, err := strconv.Atoi(raw)
 	if err != nil || ms <= 0 {
-		return 0, errors.New("ICONFIGLY_WORKER_POLL_MS must be a positive integer")
+		return 0, errors.New(envKey + " must be a positive integer")
 	}
 
 	return time.Duration(ms) * time.Millisecond, nil
+}
+
+func loadBreakGlassMaxMinutes() (int, error) {
+	raw := os.Getenv("ICONFIGLY_BREAK_GLASS_MAX_MINUTES")
+	if raw == "" {
+		return defaultBreakGlassMaxMinutes, nil
+	}
+
+	minutes, err := strconv.Atoi(raw)
+	if err != nil || minutes < minBreakGlassMaxMinutes || minutes > maxBreakGlassMaxMinutes {
+		return 0, errors.New("ICONFIGLY_BREAK_GLASS_MAX_MINUTES must be an integer between 15 and 60")
+	}
+
+	return minutes, nil
 }

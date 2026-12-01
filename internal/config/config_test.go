@@ -1,11 +1,13 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 )
 
 const validMasterKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -24,6 +26,10 @@ func clearOptionalEnv(t *testing.T) {
 		"ICONFIGLY_SMTP_FROM",
 		"ICONFIGLY_RUN_EMBEDDED_WORKER",
 		"ICONFIGLY_WORKER_POLL_MS",
+		"ICONFIGLY_OPENBAO_ADDR",
+		"ICONFIGLY_OPENBAO_TOKEN",
+		"ICONFIGLY_OPENBAO_TIMEOUT_MS",
+		"ICONFIGLY_BREAK_GLASS_MAX_MINUTES",
 	} {
 		t.Setenv(key, "")
 	}
@@ -91,6 +97,18 @@ func TestLoadUsesDefaults(t *testing.T) {
 	if cfg.WorkerPollInterval != 2000*time.Millisecond {
 		t.Fatalf("expected default worker poll interval 2000ms, got %s", cfg.WorkerPollInterval)
 	}
+	if cfg.OpenBaoAddr != "http://localhost:8200" {
+		t.Fatalf("expected default OpenBao addr http://localhost:8200, got %s", cfg.OpenBaoAddr)
+	}
+	if !cfg.OpenBaoToken.IsEmpty() {
+		t.Fatal("expected OpenBao token to be empty by default")
+	}
+	if cfg.OpenBaoTimeout != 5000*time.Millisecond {
+		t.Fatalf("expected default OpenBao timeout 5000ms, got %s", cfg.OpenBaoTimeout)
+	}
+	if cfg.BreakGlassMaxMinutes != 60 {
+		t.Fatalf("expected default BreakGlassMaxMinutes 60, got %d", cfg.BreakGlassMaxMinutes)
+	}
 }
 
 func TestLoadReadsOverrides(t *testing.T) {
@@ -106,6 +124,10 @@ func TestLoadReadsOverrides(t *testing.T) {
 	t.Setenv("ICONFIGLY_SMTP_FROM", "alerts@example.com")
 	t.Setenv("ICONFIGLY_RUN_EMBEDDED_WORKER", "false")
 	t.Setenv("ICONFIGLY_WORKER_POLL_MS", "500")
+	t.Setenv("ICONFIGLY_OPENBAO_ADDR", "http://openbao:8200")
+	t.Setenv("ICONFIGLY_OPENBAO_TOKEN", "s.secret-root-token")
+	t.Setenv("ICONFIGLY_OPENBAO_TIMEOUT_MS", "2500")
+	t.Setenv("ICONFIGLY_BREAK_GLASS_MAX_MINUTES", "45")
 
 	cfg, err := Load()
 	if err != nil {
@@ -115,8 +137,18 @@ func TestLoadReadsOverrides(t *testing.T) {
 	if cfg.Port != "9090" || cfg.Env != "production" || cfg.SessionCookieName != "custom_session" ||
 		cfg.SessionTTLHours != 48 || cfg.MasterKeyHex != validMasterKey ||
 		cfg.SMTPHost != "mailpit" || cfg.SMTPPort != 2525 || cfg.SMTPFrom != "alerts@example.com" ||
-		cfg.RunEmbeddedWorker || cfg.WorkerPollInterval != 500*time.Millisecond {
+		cfg.RunEmbeddedWorker || cfg.WorkerPollInterval != 500*time.Millisecond ||
+		cfg.OpenBaoAddr != "http://openbao:8200" || cfg.OpenBaoToken.Expose() != "s.secret-root-token" ||
+		cfg.OpenBaoTimeout != 2500*time.Millisecond || cfg.BreakGlassMaxMinutes != 45 {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+
+	dumped := fmt.Sprintf("%+v", cfg)
+	if strings.Contains(dumped, "s.secret-root-token") {
+		t.Fatal("expected formatting Config never to leak OpenBaoToken")
+	}
+	if !strings.Contains(dumped, redact.RedactedPlaceholder) {
+		t.Fatalf("expected redacted placeholder in formatted Config, got %s", dumped)
 	}
 }
 
@@ -238,6 +270,34 @@ func TestLoadRejectsInvalidWorkerPollInterval(t *testing.T) {
 
 			if _, err := Load(); err == nil {
 				t.Fatalf("expected an error for worker poll interval %q", value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidOpenBaoTimeout(t *testing.T) {
+	for _, value := range []string{"abc", "0", "-50", "1.5"} {
+		t.Run(value, func(t *testing.T) {
+			clearOptionalEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("ICONFIGLY_OPENBAO_TIMEOUT_MS", value)
+
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected an error for OpenBao timeout %q", value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidBreakGlassMaxMinutes(t *testing.T) {
+	for _, value := range []string{"abc", "0", "14", "61", "30.5"} {
+		t.Run(value, func(t *testing.T) {
+			clearOptionalEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("ICONFIGLY_BREAK_GLASS_MAX_MINUTES", value)
+
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected an error for BreakGlassMaxMinutes %q", value)
 			}
 		})
 	}

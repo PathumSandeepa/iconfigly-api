@@ -3,13 +3,22 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PathumSandeepa/iconfigly-api/internal/access"
 	"github.com/PathumSandeepa/iconfigly-api/internal/config"
+	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -307,5 +316,239 @@ func TestNewRuntimeAndWorkersInitializeCleanly(t *testing.T) {
 
 	if _, _, err := NewWorkers(config.Config{MasterKeyHex: "bad-hex"}, pool, slog.Default()); err == nil {
 		t.Fatal("expected error for invalid MasterKeyHex in strict mode")
+	}
+}
+
+func TestPhase3RoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/integrations/status"},
+		{http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/secret-refs/0192e226-9f44-7f1b-a951-8728d48bb790/verify"},
+		{http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/secret-leases"},
+		{http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/access-requests/0192e226-9f44-7f1b-a951-8728d48bb791/credentials"},
+		{http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/access-requests/break-glass"},
+		{http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/access-requests/0192e226-9f44-7f1b-a951-8728d48bb791/audit-window"},
+		{http.MethodPost, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/access-requests/0192e226-9f44-7f1b-a951-8728d48bb791/post-incident-review"},
+	}
+
+	for _, tc := range routes {
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on %s %s without auth, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+type fakeBindingsRepo struct {
+	bindings []*access.RoleBinding
+}
+
+func (f *fakeBindingsRepo) Create(context.Context, *access.RoleBinding) error { return nil }
+func (f *fakeBindingsRepo) GetByID(context.Context, uuid.UUID, uuid.UUID) (*access.RoleBinding, error) {
+	return nil, errors.New("not found")
+}
+func (f *fakeBindingsRepo) Delete(context.Context, uuid.UUID, uuid.UUID) error { return nil }
+func (f *fakeBindingsRepo) ListByProject(context.Context, uuid.UUID, uuid.UUID) ([]*access.RoleBinding, error) {
+	return f.bindings, nil
+}
+func (f *fakeBindingsRepo) ListByScope(context.Context, uuid.UUID, access.ScopeType, uuid.UUID) ([]*access.RoleBinding, error) {
+	return f.bindings, nil
+}
+func (f *fakeBindingsRepo) FindActiveBindingsForActor(context.Context, uuid.UUID, uuid.UUID, []uuid.UUID, []access.ScopeRef, time.Time) ([]*access.RoleBinding, error) {
+	return f.bindings, nil
+}
+func (f *fakeBindingsRepo) FindActiveBindingsForScopes(context.Context, uuid.UUID, []access.ScopeRef, time.Time) ([]*access.RoleBinding, error) {
+	return f.bindings, nil
+}
+
+func TestIntegrationsHandlerStatusAndPermissions(t *testing.T) {
+	orgID := uuid.New()
+	userID := uuid.New()
+
+	openBaoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sys/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"initialized":true,"sealed":false,"standby":false}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer openBaoSrv.Close()
+
+	smtpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer smtpLn.Close()
+	go func() {
+		for {
+			conn, err := smtpLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(smtpLn.Addr().String())
+	smtpPort, _ := strconv.Atoi(portStr)
+
+	obProv, err := secretprovider.NewOpenBaoProvider(openBaoSrv.URL, "s.test-token", 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpenBaoProvider: %v", err)
+	}
+	reg := secretprovider.NewRegistry("OPENBAO", obProv, secretprovider.NewMockProvider())
+	cfg := config.Config{
+		OpenBaoAddr:    openBaoSrv.URL,
+		OpenBaoToken:   redact.NewSecretString("s.test-token"),
+		OpenBaoTimeout: 2 * time.Second,
+		SMTPHost:       host,
+		SMTPPort:       smtpPort,
+		SMTPFrom:       "alerts@iconfigly.local",
+	}
+
+	binding := &access.RoleBinding{
+		ID:             uuid.New(),
+		OrganizationID: orgID,
+		SubjectType:    access.SubjectUser,
+		SubjectID:      userID,
+		RoleName:       access.RoleViewer,
+		ScopeType:      access.ScopeOrg,
+		ScopeID:        orgID,
+	}
+
+	t.Run("unauthenticated returns 401", func(t *testing.T) {
+		authz := access.NewAuthorizer(&fakeBindingsRepo{})
+		h := NewIntegrationsHandler(authz, reg, true, cfg)
+		rec := httptest.NewRecorder()
+		h.HandleGetStatus(rec, httptest.NewRequest(http.MethodGet, "/api/v1/integrations/status", nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+	})
+
+	t.Run("unauthorized without catalog.read returns 403", func(t *testing.T) {
+		authz := access.NewAuthorizer(&fakeBindingsRepo{})
+		h := NewIntegrationsHandler(authz, reg, true, cfg)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/integrations/status", nil)
+		req = req.WithContext(access.WithActor(req.Context(), access.Actor{
+			UserID:         userID,
+			OrganizationID: orgID,
+		}))
+		rec := httptest.NewRecorder()
+		h.HandleGetStatus(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d", rec.Code)
+		}
+	})
+
+	t.Run("authorized reports healthy openbao and smtp", func(t *testing.T) {
+		authz := access.NewAuthorizer(&fakeBindingsRepo{bindings: []*access.RoleBinding{binding}})
+		h := NewIntegrationsHandler(authz, reg, true, cfg)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/integrations/status", nil)
+		req = req.WithContext(access.WithActor(req.Context(), access.Actor{
+			UserID:         userID,
+			OrganizationID: orgID,
+		}))
+		rec := httptest.NewRecorder()
+		h.HandleGetStatus(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var envelope struct {
+			Data IntegrationsStatus `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if !envelope.Data.OpenBao.Healthy || envelope.Data.OpenBao.Status != "connected" || envelope.Data.OpenBao.Provider != "OPENBAO" {
+			t.Fatalf("unexpected OpenBao status: %+v", envelope.Data.OpenBao)
+		}
+		if !envelope.Data.SMTP.Healthy || envelope.Data.SMTP.Status != "connected" || envelope.Data.SMTP.Port != smtpPort {
+			t.Fatalf("unexpected SMTP status: %+v", envelope.Data.SMTP)
+		}
+		if strings.Contains(rec.Body.String(), "s.test-token") {
+			t.Fatal("integration status response must never leak OpenBaoToken")
+		}
+	})
+
+	t.Run("unreachable dependencies report false without failing request", func(t *testing.T) {
+		downOpenBao, err := secretprovider.NewOpenBaoProvider("http://127.0.0.1:1", "s.test-token", 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("NewOpenBaoProvider: %v", err)
+		}
+		downReg := secretprovider.NewRegistry("OPENBAO", downOpenBao)
+		authz := access.NewAuthorizer(&fakeBindingsRepo{bindings: []*access.RoleBinding{binding}})
+		downCfg := cfg
+		downCfg.SMTPPort = 1
+		h := NewIntegrationsHandler(authz, downReg, true, downCfg)
+		h.dialTCP = func(context.Context, string) error {
+			return errors.New("dial tcp: connection refused")
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/integrations/status", nil)
+		req = req.WithContext(access.WithActor(req.Context(), access.Actor{
+			UserID:         userID,
+			OrganizationID: orgID,
+		}))
+		rec := httptest.NewRecorder()
+		h.HandleGetStatus(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 status payload even when backends are down, got %d", rec.Code)
+		}
+		var envelope struct {
+			Data IntegrationsStatus `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if envelope.Data.OpenBao.Healthy || envelope.Data.OpenBao.Status != "unreachable" {
+			t.Fatalf("expected OpenBao unreachable, got %+v", envelope.Data.OpenBao)
+		}
+		if envelope.Data.SMTP.Healthy || envelope.Data.SMTP.Status != "unreachable" {
+			t.Fatalf("expected SMTP unreachable, got %+v", envelope.Data.SMTP)
+		}
+		if strings.Contains(rec.Body.String(), "connection refused") {
+			t.Fatal("raw dial error must not leak in status payload")
+		}
+	})
+}
+
+func TestReadyRouteChecksOpenBaoWhenConfigured(t *testing.T) {
+	openBaoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sys/health" {
+			w.WriteHeader(http.StatusServiceUnavailable) // simulate sealed OpenBao
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer openBaoSrv.Close()
+
+	pool, err := pgxpool.New(context.Background(), "postgres://user:pass@127.0.0.1:1/db?sslmode=disable")
+	if err != nil {
+		t.Fatalf("create lazy pool: %v", err)
+	}
+	defer pool.Close()
+
+	rt, err := NewRuntime(config.Config{
+		Port:           "8080",
+		MasterKeyHex:   strings.Repeat("a", 64),
+		OpenBaoAddr:    openBaoSrv.URL,
+		OpenBaoToken:   redact.NewSecretString("s.test-token"),
+		OpenBaoTimeout: time.Second,
+	}, pool, slog.Default())
+	if err != nil {
+		t.Fatalf("NewRuntime with OpenBao failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	rt.HTTPServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when dependencies are down, got %d", rec.Code)
 	}
 }
