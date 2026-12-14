@@ -552,3 +552,13 @@ func TestReadyRouteChecksOpenBaoWhenConfigured(t *testing.T) {
 		t.Fatalf("expected 503 when dependencies are down, got %d", rec.Code)
 	}
 }
+
+func TestRuntimeBundleRouteIsRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/runtime/bundle?project=core-banking&service=payment-service&env=uat", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request on runtime bundle, got %d", rec.Code)
+	}
+}

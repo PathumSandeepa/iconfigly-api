@@ -22,6 +22,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/organization"
 	"github.com/PathumSandeepa/iconfigly-api/internal/project"
 	"github.com/PathumSandeepa/iconfigly-api/internal/resource"
+	"github.com/PathumSandeepa/iconfigly-api/internal/runtime"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretref"
 	"github.com/PathumSandeepa/iconfigly-api/internal/service"
@@ -262,6 +263,11 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 
 	integrationsHandler := NewIntegrationsHandler(authorizer, providerRegistry, openBaoConfigured, cfg)
 	integrationsHandler.RegisterRoutes(mux)
+
+	runtimeRepo := runtime.NewPostgresRepository(txManager)
+	runtimeSvc := runtime.NewService(runtimeRepo, authorizer, providerRegistry, auditSvc)
+	runtimeHandler := runtime.NewHandler(runtimeSvc)
+	runtimeHandler.RegisterRoutes(mux)
 
 	outboxWorker := worker.NewOutboxWorker(notifSvc, cfg.WorkerPollInterval, 20, logger)
 	expiryWorker := worker.NewExpiryWorker(accessSvc, 30*time.Second, logger)

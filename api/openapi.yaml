@@ -955,6 +955,71 @@ paths:
           $ref: "#/components/responses/ProblemError"
         "403":
           $ref: "#/components/responses/ProblemError"
+  /api/v1/runtime/bundle:
+    get:
+      tags: [Runtime]
+      summary: Assemble unified runtime configuration bundle with conditional ETag caching (`config.read`, optional `secretref.resolve`)
+      parameters:
+        - name: project
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: service
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: env
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: resolve_secrets
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Unified runtime bundle
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/RuntimeBundle"
+        "304":
+          description: Runtime bundle unchanged for supplied If-None-Match ETag
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
 
 components:
   securitySchemes:
@@ -1088,3 +1153,69 @@ components:
               type: string
             healthy:
               type: boolean
+    VersionVector:
+      type: object
+      required: [config_version, resource_versions, secret_versions]
+      properties:
+        config_version:
+          type: integer
+        resource_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        secret_versions:
+          type: object
+          additionalProperties:
+            type: integer
+    RuntimeBundle:
+      type: object
+      required:
+        - service_id
+        - environment_id
+        - project_slug
+        - service_slug
+        - environment_slug
+        - etag
+        - version_vector
+        - configs
+        - resources
+        - secrets
+        - flat_env
+        - generated_at
+      properties:
+        service_id:
+          type: string
+          format: uuid
+        environment_id:
+          type: string
+          format: uuid
+        project_slug:
+          type: string
+        service_slug:
+          type: string
+        environment_slug:
+          type: string
+        etag:
+          type: string
+        version_vector:
+          $ref: "#/components/schemas/VersionVector"
+        configs:
+          type: object
+          additionalProperties:
+            type: string
+        resources:
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties: true
+        secrets:
+          type: object
+          additionalProperties:
+            type: string
+        flat_env:
+          type: object
+          additionalProperties:
+            type: string
+        generated_at:
+          type: string
+          format: date-time
