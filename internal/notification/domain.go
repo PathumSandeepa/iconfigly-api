@@ -58,6 +58,9 @@ const (
 	EventAccessRevoked    = "access.revoked"
 	EventAccessExpired    = "access.expired"
 	EventAccessBreakGlass = "access.break_glass"
+
+	EventRolloutCompleted     = "rollout.completed"
+	EventTelemetryDriftDetect = "telemetry.drift_detected"
 )
 
 const DefaultMaxAttempts = 5

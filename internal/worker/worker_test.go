@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,9 +23,11 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/database"
 	"github.com/PathumSandeepa/iconfigly-api/internal/notification"
+	"github.com/PathumSandeepa/iconfigly-api/internal/runtime"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretprovider"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
+	"github.com/PathumSandeepa/iconfigly-api/internal/telemetry"
 	"github.com/PathumSandeepa/iconfigly-api/internal/user"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -649,5 +653,206 @@ func TestExpiryWorker_LiveOpenBaoDynamicLeaseIssueConnectAndRevoke(t *testing.T)
 	}
 	if leakedCount != 0 {
 		t.Fatalf("found %d audit_logs rows containing ephemeral password", leakedCount)
+	}
+}
+
+type stubDriftSweeper struct {
+	staleCount   int
+	stalledCount int
+	prunedCount  int
+	staleAfter   time.Duration
+	stallAfter   time.Duration
+	pruneCutoff  time.Time
+}
+
+func (s *stubDriftSweeper) SweepStaleInstances(_ context.Context, _ time.Time, staleAfter time.Duration) (int, error) {
+	s.staleAfter = staleAfter
+	return s.staleCount, nil
+}
+
+func (s *stubDriftSweeper) SweepStalledRollouts(_ context.Context, _ time.Time, stallAfter time.Duration) (int, error) {
+	s.stallAfter = stallAfter
+	return s.stalledCount, nil
+}
+
+func (s *stubDriftSweeper) PruneExpiredHeartbeats(_ context.Context, olderThan time.Time) (int, error) {
+	s.pruneCutoff = olderThan
+	return s.prunedCount, nil
+}
+
+func TestDriftWorkerRunOnceAndLogging(t *testing.T) {
+	sweeper := &stubDriftSweeper{staleCount: 2, stalledCount: 1, prunedCount: 3}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	w := NewDriftWorker(sweeper, 0, 0, 0, logger)
+	if w.pollInterval != 30*time.Second || w.staleAfter != 90*time.Second || w.stallAfter != 10*time.Minute {
+		t.Fatalf("unexpected DriftWorker defaults: poll=%s stale=%s stall=%s", w.pollInterval, w.staleAfter, w.stallAfter)
+	}
+
+	total, err := w.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce error: %v", err)
+	}
+	if total != 6 {
+		t.Fatalf("expected total=6, got %d", total)
+	}
+	if sweeper.staleAfter != 90*time.Second || sweeper.stallAfter != 10*time.Minute {
+		t.Fatalf("unexpected sweeper durations: stale=%s stall=%s", sweeper.staleAfter, sweeper.stallAfter)
+	}
+	if time.Since(sweeper.pruneCutoff) < 6*24*time.Hour {
+		t.Fatalf("expected 7-day prune cutoff, got %s", sweeper.pruneCutoff)
+	}
+	if !strings.Contains(logBuf.String(), "marked stale instance heartbeats") {
+		t.Fatalf("expected structured stale warning log, got %s", logBuf.String())
+	}
+}
+
+func TestDriftWorker_StaleHeartbeatStalledRolloutAndPrune(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("DATABASE_URL not set; skipping DriftWorker PostgreSQL integration test")
+	}
+
+	pool, err := database.NewPostgres(dbURL)
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	orgID := uuid.Must(uuid.NewV7())
+	userID := uuid.Must(uuid.NewV7())
+	teamID := uuid.Must(uuid.NewV7())
+	projectID := uuid.Must(uuid.NewV7())
+	uatEnvID := uuid.Must(uuid.NewV7())
+	prodEnvID := uuid.Must(uuid.NewV7())
+	svcID := uuid.Must(uuid.NewV7())
+	uatChangeID := uuid.Must(uuid.NewV7())
+	prodChangeID := uuid.Must(uuid.NewV7())
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM organizations WHERE id = $1`, orgID)
+	})
+
+	if _, err := pool.Exec(ctx, `INSERT INTO organizations (id, slug, name) VALUES ($1, $2, 'Drift Org')`, orgID, "drift-org-"+orgID.String()); err != nil {
+		t.Fatalf("seed org: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, organization_id, email, full_name, password_hash, is_super_admin) VALUES ($1, $2, $3, 'Drift User', 'hash', true)`, userID, orgID, "drift-"+userID.String()+"@example.com"); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO teams (id, organization_id, slug, name) VALUES ($1, $2, 'core-team', 'Core Team')`, teamID, orgID); err != nil {
+		t.Fatalf("seed team: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO projects (id, organization_id, slug, name) VALUES ($1, $2, $3, 'Core Banking')`, projectID, orgID, "core-"+projectID.String()); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO environments (id, organization_id, project_id, slug, name, tier_order, is_production) VALUES ($1, $2, $3, 'uat', 'UAT', 3, false)`, uatEnvID, orgID, projectID); err != nil {
+		t.Fatalf("seed uat env: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO environments (id, organization_id, project_id, slug, name, tier_order, is_production) VALUES ($1, $2, $3, 'prod', 'Production', 4, true)`, prodEnvID, orgID, projectID); err != nil {
+		t.Fatalf("seed prod env: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO services (id, organization_id, project_id, owner_team_id, slug, name) VALUES ($1, $2, $3, $4, 'payment-service', 'Payment Service')`, svcID, orgID, projectID, teamID); err != nil {
+		t.Fatalf("seed service: %v", err)
+	}
+
+	for idx, item := range []struct {
+		id    uuid.UUID
+		envID uuid.UUID
+	}{
+		{uatChangeID, uatEnvID},
+		{prodChangeID, prodEnvID},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO change_requests (
+				id, organization_id, project_id, environment_id, target_type, target_id,
+				title, reason, status, proposed_changes, requested_by, idempotency_key
+			) VALUES ($1, $2, $3, $4, 'SERVICE_CONFIG', $5, 'Config Rollout', 'Rollout test', 'APPLIED', '[]'::jsonb, $6, $7)
+		`, item.id, orgID, projectID, item.envID, svcID, userID, fmt.Sprintf("drift-cr-%d-%s", idx, item.id.String())); err != nil {
+			t.Fatalf("seed change request: %v", err)
+		}
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO instance_heartbeats (organization_id, project_id, environment_id, service_id, instance_id, client_type, drift_status, last_seen_at)
+		VALUES
+			($1, $2, $3, $4, 'pod-uat-stale', 'SDK_GO', 'IN_SYNC', NOW() - INTERVAL '120 seconds'),
+			($1, $2, $3, $4, 'pod-uat-drifted', 'SDK_GO', 'DRIFTED', NOW()),
+			($1, $2, $3, $4, 'pod-uat-old-dereg', 'CLI', 'DEREGISTERED', NOW() - INTERVAL '8 days'),
+			($1, $2, $5, $4, 'pod-prod-drifted', 'SDK_JAVA', 'DRIFTED', NOW())
+	`, orgID, projectID, uatEnvID, svcID, prodEnvID); err != nil {
+		t.Fatalf("seed heartbeats: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO service_rollouts (
+			organization_id, project_id, environment_id, change_request_id, service_id,
+			expected_config_version, total_instances, updated_instances, drifted_instances, status, started_at
+		) VALUES
+			($1, $2, $3, $4, $5, 2, 2, 1, 1, 'IN_PROGRESS', NOW() - INTERVAL '15 minutes'),
+			($1, $2, $6, $7, $5, 2, 1, 0, 1, 'IN_PROGRESS', NOW() - INTERVAL '15 minutes')
+	`, orgID, projectID, uatEnvID, uatChangeID, svcID, prodEnvID, prodChangeID); err != nil {
+		t.Fatalf("seed rollouts: %v", err)
+	}
+
+	txManager := database.NewTxManager(pool)
+	auditSvc := audit.NewService(audit.NewPostgresRepository(txManager), txManager)
+	telSvc := telemetry.NewService(
+		telemetry.NewPostgresRepository(txManager),
+		runtime.NewPostgresRepository(txManager),
+		access.NewAuthorizer(access.NewPostgresRepository(txManager)),
+		telemetry.NewPostgresOutboxEnqueuer(txManager),
+		txManager,
+	).WithAuditService(auditSvc)
+
+	var logBuf bytes.Buffer
+	w := NewDriftWorker(telSvc, 30*time.Second, 90*time.Second, 10*time.Minute, slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	if _, err := w.RunOnce(ctx); err != nil {
+		t.Fatalf("DriftWorker RunOnce: %v", err)
+	}
+
+	var staleStatus string
+	if err := pool.QueryRow(ctx, `SELECT drift_status FROM instance_heartbeats WHERE environment_id = $1 AND instance_id = 'pod-uat-stale'`, uatEnvID).Scan(&staleStatus); err != nil || staleStatus != "STALE" {
+		t.Fatalf("expected pod-uat-stale to transition to STALE, got %q err=%v", staleStatus, err)
+	}
+
+	var oldCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM instance_heartbeats WHERE environment_id = $1 AND instance_id = 'pod-uat-old-dereg'`, uatEnvID).Scan(&oldCount); err != nil || oldCount != 0 {
+		t.Fatalf("expected 8-day-old deregistered heartbeat to be pruned, count=%d err=%v", oldCount, err)
+	}
+
+	for _, envCheck := range []struct {
+		envID        uuid.UUID
+		wantSeverity string
+	}{
+		{uatEnvID, "WARNING"},
+		{prodEnvID, "CRITICAL"},
+	} {
+		var rolloutStatus string
+		var alertedAt *time.Time
+		if err := pool.QueryRow(ctx, `SELECT status, stalled_alerted_at FROM service_rollouts WHERE environment_id = $1 AND service_id = $2`, envCheck.envID, svcID).Scan(&rolloutStatus, &alertedAt); err != nil {
+			t.Fatalf("query rollout status: %v", err)
+		}
+		if rolloutStatus != "STALLED" || alertedAt == nil {
+			t.Fatalf("expected STALLED rollout with alerted_at for env %s, got %s alerted=%v", envCheck.envID, rolloutStatus, alertedAt)
+		}
+
+		var payloadRaw []byte
+		if err := pool.QueryRow(ctx, `SELECT payload FROM outbox_events WHERE organization_id = $1 AND environment_id = $2 AND event_type = 'telemetry.drift_detected'`, orgID, envCheck.envID).Scan(&payloadRaw); err != nil {
+			t.Fatalf("query drift outbox event for env %s: %v", envCheck.envID, err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(payloadRaw, &payload); err != nil {
+			t.Fatalf("unmarshal outbox payload: %v", err)
+		}
+		if payload["severity"] != envCheck.wantSeverity {
+			t.Fatalf("expected severity %s for env %s, got %v", envCheck.wantSeverity, envCheck.envID, payload["severity"])
+		}
+	}
+
+	var auditCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE organization_id = $1 AND action = 'telemetry.rollout_stalled'`, orgID).Scan(&auditCount); err != nil || auditCount != 2 {
+		t.Fatalf("expected 2 telemetry.rollout_stalled audit entries, got %d err=%v", auditCount, err)
 	}
 }

@@ -64,6 +64,7 @@ type Runtime struct {
 	HTTPServer   *http.Server
 	OutboxWorker *worker.OutboxWorker
 	ExpiryWorker *worker.ExpiryWorker
+	DriftWorker  *worker.DriftWorker
 }
 
 func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) *http.Server {
@@ -272,7 +273,8 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 
 	telemetryRepo := telemetry.NewPostgresRepository(txManager)
 	telemetryOutbox := telemetry.NewPostgresOutboxEnqueuer(txManager)
-	telemetrySvc := telemetry.NewService(telemetryRepo, runtimeRepo, authorizer, telemetryOutbox, txManager)
+	telemetrySvc := telemetry.NewService(telemetryRepo, runtimeRepo, authorizer, telemetryOutbox, txManager).
+		WithAuditService(auditSvc)
 	telemetryHandler := telemetry.NewHandler(telemetrySvc)
 	telemetryHandler.RegisterRoutes(mux)
 
@@ -280,6 +282,13 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 
 	outboxWorker := worker.NewOutboxWorker(notifSvc, cfg.WorkerPollInterval, 20, logger)
 	expiryWorker := worker.NewExpiryWorker(accessSvc, 30*time.Second, logger)
+	driftWorker := worker.NewDriftWorker(
+		telemetrySvc,
+		30*time.Second,
+		time.Duration(cfg.HeartbeatStaleSeconds)*time.Second,
+		time.Duration(cfg.RolloutStallMinutes)*time.Minute,
+		logger,
+	)
 
 	handler := httputil.Chain(
 		mux,
@@ -298,5 +307,6 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 		},
 		OutboxWorker: outboxWorker,
 		ExpiryWorker: expiryWorker,
+		DriftWorker:  driftWorker,
 	}, cipherErr
 }

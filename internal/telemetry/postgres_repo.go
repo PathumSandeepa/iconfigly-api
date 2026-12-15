@@ -506,6 +506,143 @@ func (r *postgresRepository) ListRolloutsByChangeRequest(
 	return list, nil
 }
 
+func (r *postgresRepository) MarkStaleHeartbeats(ctx context.Context, cutoff time.Time) ([]StaleHeartbeatRef, error) {
+	conn := r.txManager.Conn(ctx)
+	ts := cutoff.UTC().Truncate(time.Microsecond)
+
+	rows, err := conn.Query(ctx, `
+		UPDATE instance_heartbeats
+		SET drift_status = 'STALE'
+		WHERE drift_status IN ('IN_SYNC', 'DRIFTED')
+		  AND last_seen_at <= $1
+		RETURNING organization_id, service_id, environment_id, instance_id
+	`, ts)
+	if err != nil {
+		return nil, fmt.Errorf("mark stale heartbeats: %w", err)
+	}
+	defer rows.Close()
+
+	refs := make([]StaleHeartbeatRef, 0)
+	for rows.Next() {
+		var ref StaleHeartbeatRef
+		if err := rows.Scan(&ref.OrganizationID, &ref.ServiceID, &ref.EnvironmentID, &ref.InstanceID); err != nil {
+			return nil, fmt.Errorf("scan stale heartbeat ref: %w", err)
+		}
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stale heartbeat refs: %w", err)
+	}
+
+	return refs, nil
+}
+
+func (r *postgresRepository) ListStalledRolloutCandidates(ctx context.Context, cutoff time.Time) ([]StalledRolloutCandidate, error) {
+	conn := r.txManager.Conn(ctx)
+	ts := cutoff.UTC().Truncate(time.Microsecond)
+
+	rows, err := conn.Query(ctx, `
+		SELECT sr.id, sr.organization_id, sr.project_id, sr.environment_id, sr.change_request_id, sr.service_id,
+		       sr.expected_config_version, sr.expected_resource_versions, sr.expected_secret_versions,
+		       sr.total_instances, sr.updated_instances, sr.drifted_instances, sr.stale_instances,
+		       sr.status, sr.started_at, sr.completed_at, sr.stalled_alerted_at, sr.updated_at,
+		       s.slug, s.name, s.owner_team_id, t.name, e.slug, e.is_production, cr.requested_by
+		FROM service_rollouts sr
+		JOIN services s ON s.id = sr.service_id
+		JOIN teams t ON t.id = s.owner_team_id
+		JOIN environments e ON e.id = sr.environment_id
+		JOIN change_requests cr ON cr.id = sr.change_request_id
+		WHERE sr.status = 'IN_PROGRESS'
+		  AND sr.started_at <= $1
+		  AND sr.drifted_instances > 0
+		ORDER BY sr.started_at ASC
+	`, ts)
+	if err != nil {
+		return nil, fmt.Errorf("query stalled rollout candidates: %w", err)
+	}
+	defer rows.Close()
+
+	candidates := make([]StalledRolloutCandidate, 0)
+	for rows.Next() {
+		var cand StalledRolloutCandidate
+		var resBytes, secBytes []byte
+		var rawStatus string
+		if err := rows.Scan(
+			&cand.ID,
+			&cand.OrganizationID,
+			&cand.ProjectID,
+			&cand.EnvironmentID,
+			&cand.ChangeRequestID,
+			&cand.ServiceID,
+			&cand.ExpectedConfigVersion,
+			&resBytes,
+			&secBytes,
+			&cand.TotalInstances,
+			&cand.UpdatedInstances,
+			&cand.DriftedInstances,
+			&cand.StaleInstances,
+			&rawStatus,
+			&cand.StartedAt,
+			&cand.CompletedAt,
+			&cand.StalledAlertedAt,
+			&cand.UpdatedAt,
+			&cand.ServiceSlug,
+			&cand.ServiceName,
+			&cand.OwnerTeamID,
+			&cand.OwnerTeamName,
+			&cand.EnvironmentSlug,
+			&cand.IsProduction,
+			&cand.RequestedBy,
+		); err != nil {
+			return nil, fmt.Errorf("scan stalled rollout candidate: %w", err)
+		}
+		cand.Status = RolloutStatus(rawStatus)
+		cand.ExpectedResourceVersions = unmarshalVersionMap(resBytes)
+		cand.ExpectedSecretVersions = unmarshalVersionMap(secBytes)
+		candidates = append(candidates, cand)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stalled rollout candidates: %w", err)
+	}
+
+	return candidates, nil
+}
+
+func (r *postgresRepository) MarkRolloutStalled(ctx context.Context, rolloutID uuid.UUID, now time.Time) (bool, error) {
+	conn := r.txManager.Conn(ctx)
+	ts := now.UTC().Truncate(time.Microsecond)
+
+	tag, err := conn.Exec(ctx, `
+		UPDATE service_rollouts
+		SET status = 'STALLED',
+		    stalled_alerted_at = $2,
+		    updated_at = $2
+		WHERE id = $1
+		  AND status = 'IN_PROGRESS'
+	`, rolloutID, ts)
+	if err != nil {
+		return false, fmt.Errorf("mark rollout stalled: %w", err)
+	}
+
+	return tag.RowsAffected() > 0, nil
+}
+
+func (r *postgresRepository) PruneHistoricalHeartbeats(ctx context.Context, cutoff time.Time) (int, error) {
+	conn := r.txManager.Conn(ctx)
+	ts := cutoff.UTC().Truncate(time.Microsecond)
+
+	tag, err := conn.Exec(ctx, `
+		DELETE FROM instance_heartbeats
+		WHERE drift_status IN ('DEREGISTERED', 'STALE')
+		  AND last_seen_at <= $1
+	`, ts)
+	if err != nil {
+		return 0, fmt.Errorf("prune historical heartbeats: %w", err)
+	}
+
+	return int(tag.RowsAffected()), nil
+}
+
 func scanHeartbeat(row pgx.Row) (InstanceHeartbeat, error) {
 	var hb InstanceHeartbeat
 	var rawClientType, rawDriftStatus string

@@ -30,6 +30,8 @@ func clearOptionalEnv(t *testing.T) {
 		"ICONFIGLY_OPENBAO_TOKEN",
 		"ICONFIGLY_OPENBAO_TIMEOUT_MS",
 		"ICONFIGLY_BREAK_GLASS_MAX_MINUTES",
+		"ICONFIGLY_HEARTBEAT_STALE_SECONDS",
+		"ICONFIGLY_ROLLOUT_STALL_MINUTES",
 	} {
 		t.Setenv(key, "")
 	}
@@ -109,6 +111,12 @@ func TestLoadUsesDefaults(t *testing.T) {
 	if cfg.BreakGlassMaxMinutes != 60 {
 		t.Fatalf("expected default BreakGlassMaxMinutes 60, got %d", cfg.BreakGlassMaxMinutes)
 	}
+	if cfg.HeartbeatStaleSeconds != 90 {
+		t.Fatalf("expected default HeartbeatStaleSeconds 90, got %d", cfg.HeartbeatStaleSeconds)
+	}
+	if cfg.RolloutStallMinutes != 10 {
+		t.Fatalf("expected default RolloutStallMinutes 10, got %d", cfg.RolloutStallMinutes)
+	}
 }
 
 func TestLoadReadsOverrides(t *testing.T) {
@@ -128,6 +136,8 @@ func TestLoadReadsOverrides(t *testing.T) {
 	t.Setenv("ICONFIGLY_OPENBAO_TOKEN", "s.secret-root-token")
 	t.Setenv("ICONFIGLY_OPENBAO_TIMEOUT_MS", "2500")
 	t.Setenv("ICONFIGLY_BREAK_GLASS_MAX_MINUTES", "45")
+	t.Setenv("ICONFIGLY_HEARTBEAT_STALE_SECONDS", "120")
+	t.Setenv("ICONFIGLY_ROLLOUT_STALL_MINUTES", "15")
 
 	cfg, err := Load()
 	if err != nil {
@@ -139,7 +149,8 @@ func TestLoadReadsOverrides(t *testing.T) {
 		cfg.SMTPHost != "mailpit" || cfg.SMTPPort != 2525 || cfg.SMTPFrom != "alerts@example.com" ||
 		cfg.RunEmbeddedWorker || cfg.WorkerPollInterval != 500*time.Millisecond ||
 		cfg.OpenBaoAddr != "http://openbao:8200" || cfg.OpenBaoToken.Expose() != "s.secret-root-token" ||
-		cfg.OpenBaoTimeout != 2500*time.Millisecond || cfg.BreakGlassMaxMinutes != 45 {
+		cfg.OpenBaoTimeout != 2500*time.Millisecond || cfg.BreakGlassMaxMinutes != 45 ||
+		cfg.HeartbeatStaleSeconds != 120 || cfg.RolloutStallMinutes != 15 {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 
@@ -300,5 +311,21 @@ func TestLoadRejectsInvalidBreakGlassMaxMinutes(t *testing.T) {
 				t.Fatalf("expected an error for BreakGlassMaxMinutes %q", value)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsInvalidTelemetryTimeouts(t *testing.T) {
+	for _, envKey := range []string{"ICONFIGLY_HEARTBEAT_STALE_SECONDS", "ICONFIGLY_ROLLOUT_STALL_MINUTES"} {
+		for _, value := range []string{"abc", "0", "-5", "1.5"} {
+			t.Run(envKey+"_"+value, func(t *testing.T) {
+				clearOptionalEnv(t)
+				t.Setenv("DATABASE_URL", "postgres://example")
+				t.Setenv(envKey, value)
+
+				if _, err := Load(); err == nil {
+					t.Fatalf("expected an error for %s=%q", envKey, value)
+				}
+			})
+		}
 	}
 }

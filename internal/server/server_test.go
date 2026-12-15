@@ -302,8 +302,8 @@ func TestNewRuntimeAndWorkersInitializeCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime failed: %v", err)
 	}
-	if rt.HTTPServer == nil || rt.OutboxWorker == nil || rt.ExpiryWorker == nil {
-		t.Fatalf("expected HTTPServer, OutboxWorker, and ExpiryWorker to be initialized")
+	if rt.HTTPServer == nil || rt.OutboxWorker == nil || rt.ExpiryWorker == nil || rt.DriftWorker == nil {
+		t.Fatalf("expected HTTPServer, OutboxWorker, ExpiryWorker, and DriftWorker to be initialized")
 	}
 
 	outboxW, expiryW, err := NewWorkers(cfg, pool, slog.Default())

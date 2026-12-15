@@ -505,6 +505,33 @@ func summarizeEvent(ev *OutboxEvent) renderedEventSummary {
 			res.Title = "CRITICAL: Break-Glass Access Activated"
 			res.Message = "Emergency break-glass access was activated and requires post-incident review."
 		}
+	case EventTelemetryDriftDetect:
+		svcSlug, _ := ev.Payload["service_slug"].(string)
+		envSlug, _ := ev.Payload["environment_slug"].(string)
+		res.Severity = SeverityWarning
+		if isProd, ok := ev.Payload["is_production"].(bool); ok && isProd {
+			res.Severity = SeverityCritical
+		}
+		res.Title = fmt.Sprintf("Rollout Stalled & Drift Detected (%s)", svcSlug)
+		res.Message = fmt.Sprintf("Service %s in %s has drifted instances blocking rollout completion.", svcSlug, envSlug)
+	case EventRolloutCompleted:
+		svcSlug, _ := ev.Payload["service_slug"].(string)
+		if svcSlug == "" {
+			svcSlug, _ = ev.Payload["service_id"].(string)
+		}
+		res.Title = fmt.Sprintf("Rollout Completed (%s)", svcSlug)
+		res.Message = fmt.Sprintf("All active instances for %s have converged to the expected runtime bundle.", svcSlug)
+	}
+
+	if rawSev, ok := ev.Payload["severity"].(string); ok && rawSev != "" {
+		switch strings.ToUpper(rawSev) {
+		case "CRITICAL":
+			res.Severity = SeverityCritical
+		case "WARNING":
+			if res.Severity == SeverityInfo {
+				res.Severity = SeverityWarning
+			}
+		}
 	}
 
 	if rawRisk, ok := ev.Payload["risk_level"].(string); ok && rawRisk != "" {
@@ -560,7 +587,8 @@ func summarizeEvent(ev *OutboxEvent) renderedEventSummary {
 func isRequesterEmailEvent(eventType string) bool {
 	switch eventType {
 	case EventChangeApproved, EventChangeRejected, EventChangeApplied, EventChangeRolledBack,
-		EventAccessGranted, EventAccessApproved, EventAccessRejected, EventAccessRevoked, EventAccessExpired, EventAccessBreakGlass:
+		EventAccessGranted, EventAccessApproved, EventAccessRejected, EventAccessRevoked, EventAccessExpired, EventAccessBreakGlass,
+		EventTelemetryDriftDetect, EventRolloutCompleted:
 		return true
 	default:
 		return false
