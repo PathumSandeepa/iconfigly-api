@@ -14,6 +14,24 @@ type ChangeScopeMeta struct {
 	TargetID      uuid.UUID
 }
 
+type StaleHeartbeatRef struct {
+	OrganizationID uuid.UUID
+	ServiceID      uuid.UUID
+	EnvironmentID  uuid.UUID
+	InstanceID     string
+}
+
+type StalledRolloutCandidate struct {
+	ServiceRollout
+	ServiceSlug     string
+	ServiceName     string
+	OwnerTeamID     uuid.UUID
+	OwnerTeamName   string
+	EnvironmentSlug string
+	IsProduction    bool
+	RequestedBy     uuid.UUID
+}
+
 type RuntimeReader interface {
 	ResolveTarget(ctx context.Context, orgID uuid.UUID, projectRef, serviceRef, envRef string) (*runtime.ResolvedTarget, error)
 	GetVersionVector(ctx context.Context, orgID, projectID, serviceID, envID uuid.UUID) (runtime.VersionVector, error)
@@ -35,4 +53,8 @@ type TelemetryRepository interface {
 	GetServiceNameByID(ctx context.Context, orgID, serviceID uuid.UUID) (string, error)
 	GetChangeScopeMeta(ctx context.Context, orgID, projectID, changeID uuid.UUID) (*ChangeScopeMeta, error)
 	ListRolloutsByChangeRequest(ctx context.Context, orgID, projectID, changeID uuid.UUID) ([]ServiceRolloutView, error)
+	MarkStaleHeartbeats(ctx context.Context, cutoff time.Time) ([]StaleHeartbeatRef, error)
+	ListStalledRolloutCandidates(ctx context.Context, cutoff time.Time) ([]StalledRolloutCandidate, error)
+	MarkRolloutStalled(ctx context.Context, rolloutID uuid.UUID, now time.Time) (bool, error)
+	PruneHistoricalHeartbeats(ctx context.Context, cutoff time.Time) (int, error)
 }

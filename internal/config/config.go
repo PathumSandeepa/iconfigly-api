@@ -22,10 +22,12 @@ const (
 	defaultWorkerPollIntervalMs = 2000
 	defaultOpenBaoAddr          = "http://localhost:8200"
 	defaultOpenBaoTimeoutMs     = 5000
-	defaultBreakGlassMaxMinutes = 60
-	minBreakGlassMaxMinutes     = 15
-	maxBreakGlassMaxMinutes     = 60
-	developmentEnv              = "development"
+	defaultBreakGlassMaxMinutes  = 60
+	minBreakGlassMaxMinutes      = 15
+	maxBreakGlassMaxMinutes      = 60
+	defaultHeartbeatStaleSeconds = 90
+	defaultRolloutStallMinutes   = 10
+	developmentEnv               = "development"
 	masterKeyBytes              = 32
 	developmentMasterKeySeed    = "iconfigly-development-master-key"
 )
@@ -44,8 +46,10 @@ type Config struct {
 	WorkerPollInterval   time.Duration
 	OpenBaoAddr          string
 	OpenBaoToken         redact.SecretString
-	OpenBaoTimeout       time.Duration
-	BreakGlassMaxMinutes int
+	OpenBaoTimeout        time.Duration
+	BreakGlassMaxMinutes  int
+	HeartbeatStaleSeconds int
+	RolloutStallMinutes   int
 }
 
 func Load() (Config, error) {
@@ -92,22 +96,34 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	heartbeatStaleSeconds, err := loadPositiveInt("ICONFIGLY_HEARTBEAT_STALE_SECONDS", defaultHeartbeatStaleSeconds)
+	if err != nil {
+		return Config{}, err
+	}
+
+	rolloutStallMinutes, err := loadPositiveInt("ICONFIGLY_ROLLOUT_STALL_MINUTES", defaultRolloutStallMinutes)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		DatabaseURL:          databaseURL,
-		Port:                 getEnv("PORT", defaultPort),
-		Env:                  env,
-		SessionCookieName:    getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
-		SessionTTLHours:      sessionTTLHours,
-		MasterKeyHex:         masterKeyHex,
-		SMTPHost:             getEnv("ICONFIGLY_SMTP_HOST", defaultSMTPHost),
-		SMTPPort:             smtpPort,
-		SMTPFrom:             getEnv("ICONFIGLY_SMTP_FROM", defaultSMTPFrom),
-		RunEmbeddedWorker:    runEmbeddedWorker,
-		WorkerPollInterval:   workerPollInterval,
-		OpenBaoAddr:          getEnv("ICONFIGLY_OPENBAO_ADDR", defaultOpenBaoAddr),
-		OpenBaoToken:         redact.NewSecretString(os.Getenv("ICONFIGLY_OPENBAO_TOKEN")),
-		OpenBaoTimeout:       openBaoTimeout,
-		BreakGlassMaxMinutes: breakGlassMaxMinutes,
+		DatabaseURL:           databaseURL,
+		Port:                  getEnv("PORT", defaultPort),
+		Env:                   env,
+		SessionCookieName:     getEnv("ICONFIGLY_SESSION_COOKIE", defaultSessionCookieName),
+		SessionTTLHours:       sessionTTLHours,
+		MasterKeyHex:          masterKeyHex,
+		SMTPHost:              getEnv("ICONFIGLY_SMTP_HOST", defaultSMTPHost),
+		SMTPPort:              smtpPort,
+		SMTPFrom:              getEnv("ICONFIGLY_SMTP_FROM", defaultSMTPFrom),
+		RunEmbeddedWorker:     runEmbeddedWorker,
+		WorkerPollInterval:    workerPollInterval,
+		OpenBaoAddr:           getEnv("ICONFIGLY_OPENBAO_ADDR", defaultOpenBaoAddr),
+		OpenBaoToken:          redact.NewSecretString(os.Getenv("ICONFIGLY_OPENBAO_TOKEN")),
+		OpenBaoTimeout:        openBaoTimeout,
+		BreakGlassMaxMinutes:  breakGlassMaxMinutes,
+		HeartbeatStaleSeconds: heartbeatStaleSeconds,
+		RolloutStallMinutes:   rolloutStallMinutes,
 	}, nil
 }
 
@@ -199,6 +215,20 @@ func loadPositiveDurationMs(envKey string, defaultMs int) (time.Duration, error)
 	}
 
 	return time.Duration(ms) * time.Millisecond, nil
+}
+
+func loadPositiveInt(envKey string, defaultValue int) (int, error) {
+	raw := os.Getenv(envKey)
+	if raw == "" {
+		return defaultValue, nil
+	}
+
+	val, err := strconv.Atoi(raw)
+	if err != nil || val <= 0 {
+		return 0, errors.New(envKey + " must be a positive integer")
+	}
+
+	return val, nil
 }
 
 func loadBreakGlassMaxMinutes() (int, error) {

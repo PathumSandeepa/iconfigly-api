@@ -53,7 +53,7 @@ func run(logger *slog.Logger) error {
 	var workerWG sync.WaitGroup
 	if cfg.RunEmbeddedWorker {
 		logger.Info("starting embedded background workers", "poll_interval", cfg.WorkerPollInterval.String())
-		workerWG.Add(2)
+		workerWG.Add(3)
 		go func() {
 			defer workerWG.Done()
 			rt.OutboxWorker.Start(ctx)
@@ -61,6 +61,10 @@ func run(logger *slog.Logger) error {
 		go func() {
 			defer workerWG.Done()
 			rt.ExpiryWorker.Start(ctx)
+		}()
+		go func() {
+			defer workerWG.Done()
+			rt.DriftWorker.Start(ctx)
 		}()
 	}
 

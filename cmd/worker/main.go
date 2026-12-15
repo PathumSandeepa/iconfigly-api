@@ -37,7 +37,7 @@ func run(logger *slog.Logger) error {
 	}
 	defer db.Close()
 
-	outboxWorker, expiryWorker, err := server.NewWorkers(cfg, db, logger)
+	rt, err := server.NewRuntime(cfg, db, logger)
 	if err != nil {
 		return fmt.Errorf("initialize background workers: %w", err)
 	}
@@ -53,17 +53,23 @@ func run(logger *slog.Logger) error {
 		"openbao_configured", !cfg.OpenBaoToken.IsEmpty(),
 		"openbao_timeout_ms", cfg.OpenBaoTimeout.Milliseconds(),
 		"break_glass_max_minutes", cfg.BreakGlassMaxMinutes,
+		"heartbeat_stale_seconds", cfg.HeartbeatStaleSeconds,
+		"rollout_stall_minutes", cfg.RolloutStallMinutes,
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		outboxWorker.Start(ctx)
+		rt.OutboxWorker.Start(ctx)
 	}()
 	go func() {
 		defer wg.Done()
-		expiryWorker.Start(ctx)
+		rt.ExpiryWorker.Start(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		rt.DriftWorker.Start(ctx)
 	}()
 
 	<-ctx.Done()

@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/PathumSandeepa/iconfigly-api/internal/access"
+	"github.com/PathumSandeepa/iconfigly-api/internal/audit"
 	"github.com/PathumSandeepa/iconfigly-api/internal/runtime"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/shared/redact"
 	"github.com/google/uuid"
 )
 
@@ -19,12 +21,17 @@ type TxRunner interface {
 	WithTx(ctx context.Context, fn func(context.Context) error) error
 }
 
+type AuditRecorder interface {
+	Record(ctx context.Context, cmd audit.RecordCmd) (*audit.AuditEntry, error)
+}
+
 type Service struct {
 	repo        TelemetryRepository
 	runtimeRepo RuntimeReader
 	authorizer  Authorizer
 	outbox      OutboxEnqueuer
 	txManager   TxRunner
+	auditSvc    AuditRecorder
 }
 
 func NewService(
@@ -41,6 +48,11 @@ func NewService(
 		outbox:      outbox,
 		txManager:   txManager,
 	}
+}
+
+func (s *Service) WithAuditService(auditSvc AuditRecorder) *Service {
+	s.auditSvc = auditSvc
+	return s
 }
 
 func (s *Service) runTx(ctx context.Context, fn func(context.Context) error) error {
@@ -445,6 +457,174 @@ func (s *Service) enqueueRolloutCompleted(ctx context.Context, rollout *ServiceR
 	}
 
 	return s.outbox.Enqueue(ctx, rollout.OrganizationID, &rollout.ProjectID, &rollout.EnvironmentID, "rollout.completed", payload)
+}
+
+func (s *Service) SweepStaleInstances(ctx context.Context, now time.Time, staleAfter time.Duration) (int, error) {
+	if staleAfter <= 0 {
+		staleAfter = 90 * time.Second
+	}
+	cutoff := now.UTC().Add(-staleAfter)
+
+	var markedCount int
+	if err := s.runTx(ctx, func(txCtx context.Context) error {
+		refs, err := s.repo.MarkStaleHeartbeats(txCtx, cutoff)
+		if err != nil {
+			return err
+		}
+		markedCount = len(refs)
+		if markedCount == 0 {
+			return nil
+		}
+
+		seen := make(map[string]struct{})
+		for _, ref := range refs {
+			key := ref.OrganizationID.String() + ":" + ref.ServiceID.String() + ":" + ref.EnvironmentID.String()
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			if err := s.reconcileInProgressRollout(txCtx, ref.OrganizationID, ref.ServiceID, ref.EnvironmentID, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	return markedCount, nil
+}
+
+func (s *Service) SweepStalledRollouts(ctx context.Context, now time.Time, stallAfter time.Duration) (int, error) {
+	if stallAfter <= 0 {
+		stallAfter = 10 * time.Minute
+	}
+	cutoff := now.UTC().Add(-stallAfter)
+
+	candidates, err := s.repo.ListStalledRolloutCandidates(ctx, cutoff)
+	if err != nil {
+		return 0, err
+	}
+
+	stalledCount := 0
+	for _, cand := range candidates {
+		transitioned := false
+		if err := s.runTx(ctx, func(txCtx context.Context) error {
+			updated, err := s.repo.MarkRolloutStalled(txCtx, cand.ID, now)
+			if err != nil {
+				return err
+			}
+			if !updated {
+				return nil
+			}
+			transitioned = true
+
+			driftedIDs, err := s.listDriftedInstanceIDs(txCtx, cand.OrganizationID, cand.ServiceID, cand.EnvironmentID)
+			if err != nil {
+				return err
+			}
+
+			severity := "WARNING"
+			if cand.IsProduction || strings.EqualFold(cand.EnvironmentSlug, "prod") {
+				severity = "CRITICAL"
+			}
+
+			affectedInstance := ""
+			if len(driftedIDs) > 0 {
+				affectedInstance = driftedIDs[0]
+			}
+
+			if s.auditSvc != nil {
+				if _, err := s.auditSvc.Record(txCtx, audit.RecordCmd{
+					OrganizationID: cand.OrganizationID,
+					ActorType:      audit.ActorTypeSystem,
+					Action:         "telemetry.rollout_stalled",
+					TargetType:     audit.TargetTypeService,
+					TargetID:       cand.ServiceID,
+					EnvironmentID:  &cand.EnvironmentID,
+					Metadata: redact.SanitizeMap(map[string]any{
+						"rollout_id":           cand.ID.String(),
+						"change_request_id":    cand.ChangeRequestID.String(),
+						"service_id":           cand.ServiceID.String(),
+						"service_slug":         cand.ServiceSlug,
+						"environment_slug":     cand.EnvironmentSlug,
+						"is_production":        cand.IsProduction,
+						"severity":             severity,
+						"drifted_instances":    cand.DriftedInstances,
+						"updated_instances":    cand.UpdatedInstances,
+						"total_instances":      cand.TotalInstances,
+						"affected_instance":    affectedInstance,
+						"drifted_instance_ids": driftedIDs,
+					}),
+				}); err != nil {
+					return err
+				}
+			}
+
+			if s.outbox != nil {
+				payload := map[string]any{
+					"rollout_id":              cand.ID.String(),
+					"change_request_id":       cand.ChangeRequestID.String(),
+					"service_id":              cand.ServiceID.String(),
+					"service_slug":            cand.ServiceSlug,
+					"service_name":            cand.ServiceName,
+					"environment_id":          cand.EnvironmentID.String(),
+					"environment_slug":        cand.EnvironmentSlug,
+					"is_production":           cand.IsProduction,
+					"severity":                severity,
+					"expected_config_version": cand.ExpectedConfigVersion,
+					"total_instances":         cand.TotalInstances,
+					"updated_instances":       cand.UpdatedInstances,
+					"drifted_instances":       cand.DriftedInstances,
+					"stale_instances":         cand.StaleInstances,
+					"affected_instance":       affectedInstance,
+					"drifted_instance_ids":    driftedIDs,
+					"impact_snapshot": map[string]any{
+						"risk_level": severity,
+						"affected_teams": []map[string]any{
+							{
+								"team_id":   cand.OwnerTeamID.String(),
+								"team_name": cand.OwnerTeamName,
+							},
+						},
+					},
+				}
+				if cand.RequestedBy != uuid.Nil {
+					payload["requested_by"] = cand.RequestedBy.String()
+				}
+				if err := s.outbox.Enqueue(txCtx, cand.OrganizationID, &cand.ProjectID, &cand.EnvironmentID, "telemetry.drift_detected", payload); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}); err != nil {
+			return stalledCount, err
+		}
+		if transitioned {
+			stalledCount++
+		}
+	}
+
+	return stalledCount, nil
+}
+
+func (s *Service) PruneExpiredHeartbeats(ctx context.Context, olderThan time.Time) (int, error) {
+	return s.repo.PruneHistoricalHeartbeats(ctx, olderThan)
+}
+
+func (s *Service) listDriftedInstanceIDs(ctx context.Context, orgID, serviceID, envID uuid.UUID) ([]string, error) {
+	heartbeats, err := s.repo.ListActiveHeartbeats(ctx, orgID, serviceID, envID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0)
+	for _, hb := range heartbeats {
+		if hb.DriftStatus == DriftDrifted {
+			ids = append(ids, hb.InstanceID)
+		}
+	}
+	return ids, nil
 }
 
 func uniqueServiceIDs(input ChangeRolloutInput) []uuid.UUID {

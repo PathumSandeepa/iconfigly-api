@@ -146,6 +146,61 @@ func (m *memoryTelemetryRepo) ListRolloutsByChangeRequest(_ context.Context, org
 	return out, nil
 }
 
+func (m *memoryTelemetryRepo) MarkStaleHeartbeats(_ context.Context, cutoff time.Time) ([]StaleHeartbeatRef, error) {
+	refs := make([]StaleHeartbeatRef, 0)
+	for k, hb := range m.heartbeats {
+		if (hb.DriftStatus == DriftInSync || hb.DriftStatus == DriftDrifted) && !hb.LastSeenAt.After(cutoff) {
+			hb.DriftStatus = DriftStale
+			m.heartbeats[k] = hb
+			refs = append(refs, StaleHeartbeatRef{
+				OrganizationID: hb.OrganizationID,
+				ServiceID:      hb.ServiceID,
+				EnvironmentID:  hb.EnvironmentID,
+				InstanceID:     hb.InstanceID,
+			})
+		}
+	}
+	return refs, nil
+}
+
+func (m *memoryTelemetryRepo) ListStalledRolloutCandidates(_ context.Context, cutoff time.Time) ([]StalledRolloutCandidate, error) {
+	candidates := make([]StalledRolloutCandidate, 0)
+	for _, r := range m.rollouts {
+		if r.Status == RolloutInProgress && !r.StartedAt.After(cutoff) && r.DriftedInstances > 0 {
+			candidates = append(candidates, StalledRolloutCandidate{
+				ServiceRollout:  r,
+				ServiceSlug:     "payment-service",
+				ServiceName:     m.serviceName,
+				EnvironmentSlug: "uat",
+			})
+		}
+	}
+	return candidates, nil
+}
+
+func (m *memoryTelemetryRepo) MarkRolloutStalled(_ context.Context, rolloutID uuid.UUID, now time.Time) (bool, error) {
+	for i := range m.rollouts {
+		if m.rollouts[i].ID == rolloutID && m.rollouts[i].Status == RolloutInProgress {
+			m.rollouts[i].Status = RolloutStalled
+			m.rollouts[i].StalledAlertedAt = &now
+			m.rollouts[i].UpdatedAt = now
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *memoryTelemetryRepo) PruneHistoricalHeartbeats(_ context.Context, cutoff time.Time) (int, error) {
+	pruned := 0
+	for k, hb := range m.heartbeats {
+		if (hb.DriftStatus == DriftDeregistered || hb.DriftStatus == DriftStale) && !hb.LastSeenAt.After(cutoff) {
+			delete(m.heartbeats, k)
+			pruned++
+		}
+	}
+	return pruned, nil
+}
+
 type fakeRuntimeReader struct {
 	target *runtime.ResolvedTarget
 	vv     runtime.VersionVector
