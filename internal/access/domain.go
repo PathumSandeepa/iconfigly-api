@@ -38,6 +38,8 @@ const (
 	VerbAccessBreakGlass         PermissionVerb = "access.break_glass"
 	VerbAccessPostIncidentReview PermissionVerb = "access.post_incident_review"
 	VerbAuditRead                PermissionVerb = "audit.read"
+	VerbTelemetryRead            PermissionVerb = "telemetry.read"
+	VerbTelemetryWrite           PermissionVerb = "telemetry.write"
 )
 
 type ScopeType string
@@ -209,7 +211,8 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 		switch verb {
 		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbSecretRefResolve,
 			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAccessRequest,
-			VerbAccessApprove, VerbAccessBreakGlass, VerbAccessPostIncidentReview, VerbAuditRead:
+			VerbAccessApprove, VerbAccessBreakGlass, VerbAccessPostIncidentReview, VerbAuditRead,
+			VerbTelemetryRead, VerbTelemetryWrite:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeEnvironment || targetScopeType == ScopeResource
@@ -221,7 +224,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 		switch verb {
 		case VerbCatalogRead, VerbCatalogWrite, VerbConfigRead, VerbConfigWrite, VerbSecretRefResolve,
 			VerbChangeRequest, VerbChangeApprove, VerbChangeApply, VerbAccessRead, VerbAccessRequest,
-			VerbAccessApprove, VerbAccessBreakGlass, VerbAuditRead:
+			VerbAccessApprove, VerbAccessBreakGlass, VerbAuditRead, VerbTelemetryRead, VerbTelemetryWrite:
 			return true
 		case VerbAccessManage:
 			return targetScopeType == ScopeService
@@ -231,7 +234,8 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleDeveloper:
 		switch verb {
-		case VerbCatalogRead, VerbConfigRead, VerbChangeRequest, VerbAccessRead, VerbAccessRequest:
+		case VerbCatalogRead, VerbConfigRead, VerbChangeRequest, VerbAccessRead, VerbAccessRequest,
+			VerbTelemetryRead, VerbTelemetryWrite:
 			return true
 		default:
 			return false
@@ -239,7 +243,7 @@ func HasPermission(role RoleName, verb PermissionVerb, targetScopeType ScopeType
 
 	case RoleViewer:
 		switch verb {
-		case VerbCatalogRead, VerbConfigRead, VerbAccessRead, VerbAccessRequest, VerbAuditRead:
+		case VerbCatalogRead, VerbConfigRead, VerbAccessRead, VerbAccessRequest, VerbAuditRead, VerbTelemetryRead:
 			return true
 		default:
 			return false
