@@ -15,6 +15,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/resource"
 	"github.com/PathumSandeepa/iconfigly-api/internal/secretref"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/apperror"
+	"github.com/PathumSandeepa/iconfigly-api/internal/telemetry"
 	"github.com/google/uuid"
 )
 
@@ -49,6 +50,10 @@ type EnvironmentRepository interface {
 	GetByID(ctx context.Context, orgID, projectID, envID uuid.UUID) (*environment.Environment, error)
 }
 
+type RolloutInitializer interface {
+	InitializeRolloutsForChange(ctx context.Context, input telemetry.ChangeRolloutInput) error
+}
+
 type Service struct {
 	repo           ChangeRequestRepository
 	approvalSvc    ApprovalService
@@ -62,6 +67,7 @@ type Service struct {
 	auditSvc       *audit.Service
 	outbox         OutboxEnqueuer
 	txManager      *database.TxManager
+	telemetrySvc   RolloutInitializer
 }
 
 // NewService constructs a ChangeRequest application service with explicit dependencies.
@@ -93,6 +99,11 @@ func NewService(
 		outbox:         outbox,
 		txManager:      txManager,
 	}
+}
+
+func (s *Service) WithTelemetry(telemetrySvc RolloutInitializer) *Service {
+	s.telemetrySvc = telemetrySvc
+	return s
 }
 
 func (s *Service) PreviewImpact(
@@ -490,6 +501,12 @@ func (s *Service) ApplyChangeRequest(
 			return err
 		}
 
+		if s.telemetrySvc != nil {
+			if err := s.telemetrySvc.InitializeRolloutsForChange(txCtx, buildRolloutInput(cr)); err != nil {
+				return err
+			}
+		}
+
 		if err := s.recordAudit(txCtx, actor, cr, "change.applied", map[string]any{
 			"change_request_id": cr.ID.String(),
 			"target_type":       string(cr.TargetType),
@@ -815,4 +832,23 @@ func scopeForTarget(orgID, projectID, envID uuid.UUID, targetType ChangeTargetTy
 		}
 	}
 	return access.NewEnvironmentScope(orgID, projectID, envID)
+}
+
+func buildRolloutInput(cr *ChangeRequest) telemetry.ChangeRolloutInput {
+	var serviceIDs []uuid.UUID
+	if cr.ImpactSnapshot != nil {
+		serviceIDs = make([]uuid.UUID, 0, len(cr.ImpactSnapshot.DirectServices))
+		for _, svc := range cr.ImpactSnapshot.DirectServices {
+			serviceIDs = append(serviceIDs, svc.ServiceID)
+		}
+	}
+	return telemetry.ChangeRolloutInput{
+		OrganizationID:   cr.OrganizationID,
+		ProjectID:        cr.ProjectID,
+		EnvironmentID:    cr.EnvironmentID,
+		ChangeRequestID:  cr.ID,
+		TargetType:       string(cr.TargetType),
+		TargetID:         cr.TargetID,
+		DirectServiceIDs: serviceIDs,
+	}
 }

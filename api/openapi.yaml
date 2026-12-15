@@ -1020,6 +1020,121 @@ paths:
           $ref: "#/components/responses/ProblemError"
         "422":
           $ref: "#/components/responses/ProblemError"
+  /api/v1/telemetry/heartbeat:
+    post:
+      tags: [Telemetry]
+      summary: Ingest instance heartbeat, evaluate multi-dimensional drift, and reconcile active rollouts (`telemetry.write`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HeartbeatRequest"
+      responses:
+        "200":
+          description: Heartbeat evaluated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/HeartbeatResponse"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/telemetry/deregister:
+    post:
+      tags: [Telemetry]
+      summary: Gracefully deregister a shutting-down instance (`telemetry.write`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeregisterRequest"
+      responses:
+        "204":
+          description: Instance deregistered
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/services/{serviceSlug}/fleet:
+    get:
+      tags: [Telemetry]
+      summary: Get live fleet status and drift summary for a service in an environment (`telemetry.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: serviceSlug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: env
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Service fleet summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/FleetSummary"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
+  /api/v1/projects/{projectID}/change-requests/{changeID}/rollouts:
+    get:
+      tags: [Telemetry]
+      summary: Get per-service rollout convergence progress for a change request (`telemetry.read`)
+      parameters:
+        - $ref: "#/components/parameters/ProjectID"
+        - name: changeID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Per-service rollout convergence views
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ServiceRolloutView"
+        "401":
+          $ref: "#/components/responses/ProblemError"
+        "403":
+          $ref: "#/components/responses/ProblemError"
+        "404":
+          $ref: "#/components/responses/ProblemError"
+        "422":
+          $ref: "#/components/responses/ProblemError"
 
 components:
   securitySchemes:
@@ -1219,3 +1334,207 @@ components:
         generated_at:
           type: string
           format: date-time
+    DriftReason:
+      type: object
+      required: [dimension, key, expected, actual]
+      properties:
+        dimension:
+          type: string
+          enum: [SERVICE_CONFIG, RESOURCE_METADATA, SECRET_REF]
+        key:
+          type: string
+        expected:
+          type: integer
+        actual:
+          type: integer
+    HeartbeatRequest:
+      type: object
+      required: [project, service, environment, instance_id, client_type]
+      properties:
+        project:
+          type: string
+        service:
+          type: string
+        environment:
+          type: string
+        instance_id:
+          type: string
+        hostname:
+          type: string
+        client_type:
+          type: string
+          enum: [CLI, SDK_JS, SDK_GO, SDK_JAVA, K8S_OPERATOR]
+        client_version:
+          type: string
+        deployment_version:
+          type: string
+        active_config_version:
+          type: integer
+        active_resource_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        active_secret_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        bundle_checksum:
+          type: string
+    HeartbeatResponse:
+      type: object
+      required: [instance_id, drift_status, drift_reasons, latest_etag, reload_required]
+      properties:
+        instance_id:
+          type: string
+        drift_status:
+          type: string
+          enum: [IN_SYNC, DRIFTED, STALE, DEREGISTERED]
+        drift_reasons:
+          type: array
+          items:
+            $ref: "#/components/schemas/DriftReason"
+        latest_etag:
+          type: string
+        reload_required:
+          type: boolean
+    DeregisterRequest:
+      type: object
+      required: [project, service, environment, instance_id]
+      properties:
+        project:
+          type: string
+        service:
+          type: string
+        environment:
+          type: string
+        instance_id:
+          type: string
+    InstanceHeartbeat:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        instance_id:
+          type: string
+        hostname:
+          type: string
+        client_type:
+          type: string
+          enum: [CLI, SDK_JS, SDK_GO, SDK_JAVA, K8S_OPERATOR]
+        client_version:
+          type: string
+        deployment_version:
+          type: string
+        active_config_version:
+          type: integer
+        active_resource_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        active_secret_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        bundle_checksum:
+          type: string
+        drift_status:
+          type: string
+          enum: [IN_SYNC, DRIFTED, STALE, DEREGISTERED]
+        drift_reasons:
+          type: array
+          items:
+            $ref: "#/components/schemas/DriftReason"
+        started_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+    FleetSummary:
+      type: object
+      required: [project_id, project_slug, service_id, service_slug, service_name, environment_id, environment_slug, total_instances, in_sync_count, drifted_count, stale_count, expected_version_vector, latest_etag, instances]
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        project_slug:
+          type: string
+        service_id:
+          type: string
+          format: uuid
+        service_slug:
+          type: string
+        service_name:
+          type: string
+        environment_id:
+          type: string
+          format: uuid
+        environment_slug:
+          type: string
+        total_instances:
+          type: integer
+        in_sync_count:
+          type: integer
+        drifted_count:
+          type: integer
+        stale_count:
+          type: integer
+        expected_version_vector:
+          $ref: "#/components/schemas/VersionVector"
+        latest_etag:
+          type: string
+        instances:
+          type: array
+          items:
+            $ref: "#/components/schemas/InstanceHeartbeat"
+    ServiceRolloutView:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        change_request_id:
+          type: string
+          format: uuid
+        service_id:
+          type: string
+          format: uuid
+        service_slug:
+          type: string
+        service_name:
+          type: string
+        expected_config_version:
+          type: integer
+        expected_resource_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        expected_secret_versions:
+          type: object
+          additionalProperties:
+            type: integer
+        total_instances:
+          type: integer
+        updated_instances:
+          type: integer
+        drifted_instances:
+          type: integer
+        stale_instances:
+          type: integer
+        progress_percentage:
+          type: integer
+        status:
+          type: string
+          enum: [IN_PROGRESS, COMPLETED, STALLED, SUPERSEDED]
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        drifted_instances_list:
+          type: array
+          items:
+            $ref: "#/components/schemas/InstanceHeartbeat"

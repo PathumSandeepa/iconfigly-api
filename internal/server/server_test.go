@@ -562,3 +562,25 @@ func TestRuntimeBundleRouteIsRegistered(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated request on runtime bundle, got %d", rec.Code)
 	}
 }
+
+func TestTelemetryRoutesAreRegistered(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/telemetry/heartbeat"},
+		{http.MethodPost, "/api/v1/telemetry/deregister"},
+		{http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/services/payment-service/fleet?env=uat"},
+		{http.MethodGet, "/api/v1/projects/0192e226-9f44-7f1b-a951-8728d48bb789/change-requests/0192e226-9f44-7f1b-a951-8728d48bb790/rollouts"},
+	}
+
+	for _, rt := range routes {
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(rt.method, rt.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated request on %s %s, got %d", rt.method, rt.path, rec.Code)
+		}
+	}
+}

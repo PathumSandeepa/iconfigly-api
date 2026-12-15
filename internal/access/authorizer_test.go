@@ -663,6 +663,36 @@ func TestAuthorizerTableDrivenMatrix(t *testing.T) {
 			targetScope: paymentServiceScope,
 			wantAllowed: true,
 		},
+		{
+			name:  "DEVELOPER allowed telemetry.write on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleDeveloper, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbTelemetryWrite,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "VIEWER allowed telemetry.read on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleViewer, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbTelemetryRead,
+			targetScope: paymentServiceScope,
+			wantAllowed: true,
+		},
+		{
+			name:  "VIEWER denied telemetry.write on Service",
+			actor: Actor{UserID: userID, OrganizationID: orgID},
+			bindings: []*RoleBinding{
+				{OrganizationID: orgID, SubjectType: SubjectUser, SubjectID: userID, RoleName: RoleViewer, ScopeType: ScopeProject, ScopeID: projectID},
+			},
+			verb:        VerbTelemetryWrite,
+			targetScope: paymentServiceScope,
+			wantAllowed: false,
+		},
 	}
 
 	for _, tt := range tests {

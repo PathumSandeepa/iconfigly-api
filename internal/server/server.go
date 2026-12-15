@@ -29,6 +29,7 @@ import (
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/crypto"
 	"github.com/PathumSandeepa/iconfigly-api/internal/shared/httputil"
 	"github.com/PathumSandeepa/iconfigly-api/internal/team"
+	"github.com/PathumSandeepa/iconfigly-api/internal/telemetry"
 	"github.com/PathumSandeepa/iconfigly-api/internal/user"
 	"github.com/PathumSandeepa/iconfigly-api/internal/worker"
 	"github.com/google/uuid"
@@ -268,6 +269,14 @@ func buildRuntime(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger, stri
 	runtimeSvc := runtime.NewService(runtimeRepo, authorizer, providerRegistry, auditSvc)
 	runtimeHandler := runtime.NewHandler(runtimeSvc)
 	runtimeHandler.RegisterRoutes(mux)
+
+	telemetryRepo := telemetry.NewPostgresRepository(txManager)
+	telemetryOutbox := telemetry.NewPostgresOutboxEnqueuer(txManager)
+	telemetrySvc := telemetry.NewService(telemetryRepo, runtimeRepo, authorizer, telemetryOutbox, txManager)
+	telemetryHandler := telemetry.NewHandler(telemetrySvc)
+	telemetryHandler.RegisterRoutes(mux)
+
+	changeSvc.WithTelemetry(telemetrySvc)
 
 	outboxWorker := worker.NewOutboxWorker(notifSvc, cfg.WorkerPollInterval, 20, logger)
 	expiryWorker := worker.NewExpiryWorker(accessSvc, 30*time.Second, logger)
